@@ -221,6 +221,8 @@ pub struct Windows {
     pub confirm_exit: bool,
     /// The question before all settings go back to their defaults.
     pub confirm_reset: bool,
+    /// The first question about resetting was answered with yes: the second one shows.
+    pub confirm_reset_sure: bool,
     pub passwords: bool,
     /// The question for a new folder: the folder it goes into ("" for none) and its name.
     pub new_folder: Option<(String, String)>,
@@ -508,13 +510,17 @@ impl App {
                     cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_page"), 3u8));
                 }
                 Some("settings") => app.win.settings = true,
-                Some(v @ ("settings-look" | "settings-terminal" | "settings-security" | "settings-ai" | "settings-team")) => {
+                Some("menu") => {
+                    cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("menubar_demo"), true));
+                }
+                Some(v @ ("settings-look" | "settings-terminal" | "settings-security" | "settings-ai" | "settings-team" | "settings-reset")) => {
                     app.win.settings = true;
                     let area = match v {
                         "settings-look" => 1u8,
                         "settings-terminal" => 2,
                         "settings-security" => 4,
                         "settings-team" => 6,
+                        "settings-reset" => 7,
                         _ => 5,
                     };
                     cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_page"), area));
@@ -1903,8 +1909,18 @@ impl eframe::App for App {
 const SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
 
 pub fn big_button(ui: &mut egui::Ui, icon: &str, caption: &str, captions: bool, active: bool) -> egui::Response {
+    big_button_wide(ui, icon, caption, captions, active, 0.0)
+}
+
+/// A toolbar button whose caption starts `inset` points after the button's left edge (the button
+/// is as wide as that needs); 0 = the usual width.
+pub fn big_button_wide(ui: &mut egui::Ui, icon: &str, caption: &str, captions: bool, active: bool, inset: f32) -> egui::Response {
     let p = crate::theme::pal();
-    let size = if captions { Vec2::new(62.0, 50.0) } else { Vec2::new(34.0, 30.0) };
+    let mut size = if captions { Vec2::new(62.0, 50.0) } else { Vec2::new(34.0, 30.0) };
+    if captions && inset > 0.0 {
+        let text = ui.painter().layout_no_wrap(caption.to_string(), egui::FontId::proportional(11.5), p.text).size().x;
+        size.x = size.x.max(text + 2.0 * inset);
+    }
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = resp.hovered();
     let dark = crate::theme::is_dark();

@@ -7,7 +7,7 @@ use crate::theme;
 
 /// The areas of the settings window, in the order of the side list: number, sign, the keys of
 /// name and explanation, and whether a new part of the list starts here (the key of its heading).
-pub const AREAS: [(u8, &str, &str, &str, Option<&str>); 7] = [
+pub const AREAS: [(u8, &str, &str, &str, Option<&str>); 8] = [
     (0, "⚙", "set.area.general", "set.area.general_sub", Some("set.nav.program")),
     (1, "🎨", "set.area.look", "set.area.look_sub", None),
     (2, "⌨", "set.area.terminal", "set.area.terminal_sub", None),
@@ -15,7 +15,11 @@ pub const AREAS: [(u8, &str, &str, &str, Option<&str>); 7] = [
     (4, "🔑", "set.area.security", "set.area.security_sub", None),
     (5, "💬", "set.area.ai", "set.area.ai_sub", None),
     (6, "👥", "set.area.team", "set.area.team_sub", None),
+    (RESET_AREA, "⚠", "set.area.reset", "set.area.reset_sub", Some("set.nav.danger")),
 ];
+
+/// The last area: giving up all settings. Shown in red, apart from the others.
+pub const RESET_AREA: u8 = 7;
 
 /// Whether what is typed into the search field finds a setting: every typed word occurs in one
 /// of its texts, in any case. Nothing typed finds everything.
@@ -184,17 +188,19 @@ pub fn group(ui: &mut egui::Ui, query: &str, title: &str, mut rows: impl FnMut(&
 }
 
 /// One entry of the side list. Returns whether it was clicked.
-pub fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool) -> bool {
+pub fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, danger: bool) -> bool {
     let p = theme::pal();
+    let accent = if danger { p.danger } else { p.accent };
+    let text = if danger { p.danger } else { p.text };
     let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), egui::Sense::click());
     if selected {
-        ui.painter().rect_filled(rect, 6.0, theme::tint(p.panel, p.accent, 0.35));
-        ui.painter().rect_filled(egui::Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 6.0), Vec2::new(3.0, 18.0)), 1.5, p.accent);
+        ui.painter().rect_filled(rect, 6.0, theme::tint(p.panel, accent, 0.35));
+        ui.painter().rect_filled(egui::Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 6.0), Vec2::new(3.0, 18.0)), 1.5, accent);
     } else if r.hovered() {
         ui.painter().rect_filled(rect, 6.0, theme::tint(p.panel, p.text, 0.07));
     }
-    ui.painter().text(egui::pos2(rect.left() + 20.0, rect.center().y), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(14.0), if selected { p.text } else { p.weak });
-    ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.5), p.text);
+    ui.painter().text(egui::pos2(rect.left() + 20.0, rect.center().y), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(14.0), if danger { p.danger } else if selected { p.text } else { p.weak });
+    ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.5), text);
     r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
@@ -225,7 +231,8 @@ mod tests {
     fn every_area_has_its_own_number_and_the_list_has_two_parts() {
         let mut numbers: Vec<u8> = AREAS.iter().map(|a| a.0).collect();
         numbers.dedup();
-        assert_eq!(numbers, [0, 1, 2, 3, 4, 5, 6]);
-        assert_eq!(AREAS.iter().filter(|a| a.4.is_some()).count(), 2);
+        assert_eq!(numbers, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(AREAS.last().map(|a| a.0), Some(RESET_AREA), "resetting is the last entry");
+        assert_eq!(AREAS.iter().filter(|a| a.4.is_some()).count(), 3);
     }
 }

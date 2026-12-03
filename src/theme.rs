@@ -104,6 +104,38 @@ fn widget_radius() -> CornerRadius {
     CornerRadius::same(RADIUS)
 }
 
+/// The card a menu of the menu bar (or of the "+") opens as: a little lighter than the bar,
+/// rounded, with room around the entries.
+pub fn menu_frame() -> egui::Frame {
+    let p = pal();
+    egui::Frame::new()
+        .fill(tint(p.toolbar, p.text, 0.035))
+        .stroke(Stroke::new(1.0, p.border.gamma_multiply(0.85)))
+        .corner_radius(10)
+        .inner_margin(Margin::same(6))
+        .shadow(Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(if is_dark() { 140 } else { 45 }) })
+}
+
+/// The entries of such a menu: higher rows, and the one under the pointer on a rounded field
+/// without an outline.
+pub fn menu_items(ui: &mut egui::Ui) {
+    let p = pal();
+    ui.set_min_width(240.0);
+    ui.spacing_mut().button_padding = Vec2::new(12.0, 7.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let fill = tint(p.toolbar, p.text, 0.12);
+    let w = &mut ui.visuals_mut().widgets;
+    for s in [&mut w.hovered, &mut w.active, &mut w.open] {
+        s.weak_bg_fill = fill;
+        s.bg_fill = fill;
+        s.bg_stroke = Stroke::NONE;
+        s.corner_radius = CornerRadius::same(6);
+    }
+    w.inactive.corner_radius = CornerRadius::same(6);
+    // the line between groups: fainter than a frame's border
+    w.noninteractive.bg_stroke = Stroke::new(1.0, p.border.gamma_multiply(0.6));
+}
+
 pub fn apply(ctx: &egui::Context, dark: bool) {
     DARK.store(dark, Ordering::Relaxed);
     let p = pal();

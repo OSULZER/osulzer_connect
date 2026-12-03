@@ -1,6 +1,6 @@
 [package]
 name = "osulzer-connect"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "A tabbed terminal with saved sessions, file transfer, a password manager and access keys for AI agents"
 license-file = "LICENSE"

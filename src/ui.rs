@@ -14,10 +14,13 @@ impl App {
         let p = theme::pal();
         if self.store.settings.show_menu {
             egui::Panel::top("menubar")
-                .frame(egui::Frame::new().fill(p.toolbar).inner_margin(egui::Margin::symmetric(8, 3)))
+                .frame(egui::Frame::new().fill(p.toolbar).inner_margin(egui::Margin::symmetric(10, 5)))
                 .show_separator_line(false)
                 .show(ui, |ui| {
-                    egui::MenuBar::new().ui(ui, |ui| self.menu_bar(ui, &ctx));
+                    egui::MenuBar::new().ui(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        self.menu_bar(ui, &ctx)
+                    });
                 });
         }
         if self.store.settings.show_buttons && !self.compact {
@@ -34,15 +37,23 @@ impl App {
                         ui.painter().rect_filled(r, 0.0, theme::pal().border);
                         ui.add_space(4.0);
                     };
-                    if big_button(ui, "⭐", t("ui.sessions"), captions, self.side == Side::Sessions).clicked() {
+                    // the widest button, where most of the time is spent: its caption starts under the
+                    // first word of the menu bar (10 margin + 12 in the menu, 8 margin here)
+                    if crate::app::big_button_wide(ui, "⭐", t("ui.sessions"), captions, self.side == Side::Sessions, 14.0).clicked() {
                         self.side = Side::Sessions;
                         self.store.settings.show_sidebar = true;
                     }
                     group(ui);
                     let r = big_button(ui, "👁", t("ui.view"), captions, false);
-                    egui::Popup::menu(&r).show(|ui| self.view_menu(ui, &ctx));
+                    egui::Popup::menu(&r).gap(6.0).frame(theme::menu_frame()).show(|ui| {
+                        theme::menu_items(ui);
+                        self.view_menu(ui, &ctx)
+                    });
                     let r = big_button(ui, "⊞", "Split", captions, self.split != Split::Single);
-                    egui::Popup::menu(&r).show(|ui| self.split_menu(ui));
+                    egui::Popup::menu(&r).gap(6.0).frame(theme::menu_frame()).show(|ui| {
+                        theme::menu_items(ui);
+                        self.split_menu(ui)
+                    });
                     if crate::app::MULTIEXEC && big_button(ui, "⚡", "MultiExec", captions, self.multiexec).clicked() {
                         self.multiexec = !self.multiexec;
                     }
@@ -68,7 +79,10 @@ impl App {
                         self.dirty = true;
                     }
                     let r = big_button(ui, "❓", t("ui.help"), captions, false);
-                    egui::Popup::menu(&r).show(|ui| self.help_menu(ui));
+                    egui::Popup::menu(&r).gap(6.0).frame(theme::menu_frame()).show(|ui| {
+                        theme::menu_items(ui);
+                        self.help_menu(ui)
+                    });
                 });
             });
         }
@@ -193,11 +207,6 @@ impl App {
                 }
             } else if crate::vault::exists() && ui.button(t("ui.menu.unlock_vault")).clicked() {
                 self.vault_dialog = Some(crate::app::VaultDialog::unlock(None));
-                ui.close();
-            }
-            ui.separator();
-            if ui.button(t("ui.menu.reset_config")).clicked() {
-                self.win.confirm_reset = true;
                 ui.close();
             }
         });
@@ -1537,7 +1546,8 @@ impl App {
         ui.painter().line_segment([c - Vec2::new(5.5, 0.0), c + Vec2::new(5.5, 0.0)], stroke);
         ui.painter().line_segment([c - Vec2::new(0.0, 5.5), c + Vec2::new(0.0, 5.5)], stroke);
         let r = r.on_hover_text(t("ui.tab.new_tip")).on_hover_cursor(egui::CursorIcon::PointingHand);
-        egui::Popup::menu(&r).show(|ui| {
+        egui::Popup::menu(&r).gap(6.0).frame(theme::menu_frame()).show(|ui| {
+            theme::menu_items(ui);
             ui.set_min_width(190.0);
             for s in crate::app::new_tab_choices() {
                 if ui.button(format!("{}  {}", s.kind.icon(), s.name)).clicked() {
@@ -1705,9 +1715,12 @@ impl App {
             let mut done = crate::theme::escape(ctx);
             crate::theme::modal(egui::Id::new("confirm_reset")).show(ctx, |ui| {
                 ui.set_width(440.0);
-                theme::ask_header(ui, "⚠", theme::pal().warn, t("ui.menu.reset_config"), t("ui.reset.sub"));
-                ui.add(egui::Label::new(t("ui.reset.text")).wrap());
-                match theme::ask_buttons(ui, &[(t("common.cancel"), theme::Btn::Plain), (t("ui.reset.confirm"), theme::Btn::Danger)]) {
+                // asked twice: the first yes only leads to the second question
+                let sure = self.win.confirm_reset_sure;
+                theme::ask_header(ui, "⚠", if sure { theme::pal().danger } else { theme::pal().warn }, t("ui.menu.reset_config"), if sure { t("ui.reset.sub2") } else { t("ui.reset.sub") });
+                ui.add(egui::Label::new(if sure { t("ui.reset.text2") } else { t("ui.reset.text") }).wrap());
+                match theme::ask_buttons(ui, &[(t("common.cancel"), theme::Btn::Plain), (if sure { t("ui.reset.confirm2") } else { t("ui.reset.confirm") }, theme::Btn::Danger)]) {
+                    Some(1) if !sure => self.win.confirm_reset_sure = true,
                     Some(1) => {
                         self.store.settings = Default::default();
                         // what the settings switch on outside themselves follows at once
@@ -1722,6 +1735,7 @@ impl App {
             });
             if done {
                 self.win.confirm_reset = false;
+                self.win.confirm_reset_sure = false;
             }
         }
         if self.win.confirm_exit {
@@ -1999,7 +2013,7 @@ impl App {
         let before = format!("{:?}", self.store.settings);
         let page_id = egui::Id::new("settings_page");
         let query_id = egui::Id::new("settings_query");
-        let mut page = ctx.data(|d| d.get_temp::<u8>(page_id)).unwrap_or(0).min(6);
+        let mut page = ctx.data(|d| d.get_temp::<u8>(page_id)).unwrap_or(0).min(crate::settingsui::RESET_AREA);
         let mut query = ctx.data(|d| d.get_temp::<String>(query_id)).unwrap_or_default();
         let mut backup_now = false;
         let mut ai_key_save = false;
@@ -2010,13 +2024,35 @@ impl App {
             .id(egui::Id::new("Configuration"))
             .collapsible(false)
             .resizable(false)
-            .open(&mut open)
+            .title_bar(false)
             .fixed_size(size)
             .frame(egui::Frame::window(&ctx.global_style()).inner_margin(0))
             .show(ctx, |ui| {
             ui.set_min_size(size);
-            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            // the head: sign and name on the left, the cross on the right, a line below
+            let head = 48.0;
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(size.x, head), egui::Sense::hover());
+            let top = egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 };
+            ui.painter().rect_filled(bar, top, theme::tint(p.panel, Color32::BLACK, 0.18));
+            ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+            ui.painter().text(egui::pos2(bar.left() + 30.0, bar.center().y), egui::Align2::CENTER_CENTER, "⚙", egui::FontId::proportional(18.0), p.accent);
+            ui.painter().text(egui::pos2(bar.left() + 48.0, bar.center().y), egui::Align2::LEFT_CENTER, t("ui.settings.title"), egui::FontId::proportional(17.0), p.text);
+            let cross = egui::Rect::from_center_size(egui::pos2(bar.right() - 26.0, bar.center().y), Vec2::splat(28.0));
+            let x = ui.interact(cross, egui::Id::new("settings_close"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if x.hovered() {
+                ui.painter().rect_filled(cross, 6.0, theme::tint(p.panel, p.text, 0.12));
+            }
+            let stroke = egui::Stroke::new(1.5, if x.hovered() { p.text } else { p.weak });
+            let c = cross.center();
+            ui.painter().line_segment([c + Vec2::new(-5.0, -5.0), c + Vec2::new(5.0, 5.0)], stroke);
+            ui.painter().line_segment([c + Vec2::new(-5.0, 5.0), c + Vec2::new(5.0, -5.0)], stroke);
+            if x.clicked() {
+                open = false;
+            }
+            let size = Vec2::new(size.x, size.y - head);
             ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
                 // the side list
                 egui::Frame::new().fill(theme::tint(p.panel, Color32::BLACK, 0.18)).inner_margin(egui::Margin::symmetric(10, 12)).show(ui, |ui| {
                     ui.set_width(196.0);
@@ -2030,7 +2066,7 @@ impl App {
                                 ui.label(RichText::new(format!("  {}", t(h).to_uppercase())).size(10.5).color(p.weak));
                                 ui.add_space(2.0);
                             }
-                            if nav_item(ui, icon, t(name), page == n && query.trim().is_empty()) {
+                            if nav_item(ui, icon, t(name), page == n && query.trim().is_empty(), n == crate::settingsui::RESET_AREA) {
                                 page = n;
                                 query.clear();
                             }
@@ -2198,6 +2234,40 @@ impl App {
                                                 let _ = std::fs::create_dir_all(&d);
                                                 let _ = crate::session::open_with_desktop(&d.display().to_string());
                                             }
+                                        });
+                                    }) as usize;
+                                }
+                                crate::settingsui::RESET_AREA => {
+                                    found += group(ui, q, t("set.area.reset"), |r| {
+                                        r.block(t("set.reset.resets"), |ui| {
+                                            // a heading with a sign, then one line per point
+                                            let list = |ui: &mut egui::Ui, sign: &str, color: Color32, title: &str, points: &str| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(sign).size(16.0).color(color));
+                                                    ui.label(RichText::new(title).size(15.5).strong().color(color));
+                                                });
+                                                ui.add_space(2.0);
+                                                for point in points.split('|') {
+                                                    ui.horizontal_top(|ui| {
+                                                        ui.add_space(8.0);
+                                                        ui.label(RichText::new("•").color(p.weak));
+                                                        ui.add(egui::Label::new(point).wrap());
+                                                    });
+                                                }
+                                            };
+                                            ui.add_space(4.0);
+                                            list(ui, "↺", p.danger, t("set.reset.resets_title"), t("set.reset.resets"));
+                                            ui.add_space(12.0);
+                                            list(ui, "✔", p.ok, t("set.reset.keeps_title"), t("set.reset.keeps"));
+                                            ui.add_space(6.0);
+                                        });
+                                        r.block(t("ui.menu.reset_config"), |ui| {
+                                            ui.add_space(2.0);
+                                            if ui.add(egui::Button::new(RichText::new(format!("⚠ {}…", t("ui.menu.reset_config"))).color(Color32::WHITE)).fill(p.danger).min_size(Vec2::new(0.0, 30.0))).clicked() {
+                                                self.win.confirm_reset = true;
+                                                self.win.confirm_reset_sure = false;
+                                            }
+                                            ui.label(RichText::new(t("set.reset.twice")).small().color(p.weak));
                                         });
                                     }) as usize;
                                 }
@@ -2512,15 +2582,32 @@ pub fn bar_menu<R>(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egu
     let key = egui::Id::new("menubar_open");
     let open_now: Option<egui::Id> = ctx.data(|d| d.get_temp(key));
     let open_now = open_now.filter(|id| egui::Popup::is_id_open(&ctx, *id));
-    let r = ui.add(egui::Button::new(title).frame_when_inactive(false));
+    // the word with room on both sides; under the pointer or open it sits on a rounded field
+    let p = theme::pal();
+    let g = ui.painter().layout_no_wrap(title.to_string(), egui::FontId::proportional(14.0), p.text);
+    let (rect, r) = ui.allocate_exact_size(g.size() + Vec2::new(24.0, 10.0), egui::Sense::click());
     let id = egui::Popup::default_response_id(&r);
+    // for screenshots: the first menu shown open
+    if ctx.data(|d| d.get_temp::<bool>(egui::Id::new("menubar_demo"))).unwrap_or(false) {
+        ctx.data_mut(|d| d.remove::<bool>(egui::Id::new("menubar_demo")));
+        egui::Popup::open_id(&ctx, id);
+    }
+    let open = egui::Popup::is_id_open(&ctx, id);
+    if open || r.hovered() {
+        let fill = theme::tint(p.toolbar, p.text, if open { 0.14 } else { 0.09 });
+        ui.painter().rect_filled(rect, 7.0, fill);
+    }
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, p.text);
     if let Some(other) = open_now {
         if other != id && r.hovered() {
             egui::Popup::close_id(&ctx, other);
             egui::Popup::open_id(&ctx, id);
         }
     }
-    egui::Popup::menu(&r).show(content);
+    egui::Popup::menu(&r).gap(6.0).frame(theme::menu_frame()).show(|ui| {
+        theme::menu_items(ui);
+        content(ui)
+    });
     if egui::Popup::is_id_open(&ctx, id) {
         ctx.data_mut(|d| d.insert_temp(key, id));
     } else if open_now == Some(id) {
