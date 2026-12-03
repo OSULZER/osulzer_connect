@@ -40,7 +40,7 @@ pub fn backup(store: &Store, dir: &Path, keep: u32) -> Result<PathBuf, String> {
     }
     std::fs::write(
         target.join("README.txt"),
-        "OSULZER Connect backup\r\n\r\nstate.json            sessions, folders, macros, tunnels and settings\r\npasswords.vault       saved passwords, encrypted with your master password\r\n\r\nTo restore: copy state.json and passwords.vault into the settings folder (~/.config/osulzer-connect).\r\n",
+        "OSULZER Connect backup\r\n\r\nstate.json            sessions, folders, macros, tunnels and settings\r\npasswords.vault       saved passwords, encrypted with your master password (readable by anyone if you chose to have none)\r\n\r\nTo restore: copy state.json and passwords.vault into the settings folder (~/.config/osulzer-connect).\r\n",
     )
     .map_err(|e| e.to_string())?;
     prune(dir, keep.max(1));

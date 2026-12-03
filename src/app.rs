@@ -316,6 +316,8 @@ pub struct App {
     pub vault_declined: bool,
     /// The full-window unlock screen at start.
     pub lock_screen: bool,
+    /// Team connections: the settings forms and the sync.
+    pub team_ui: crate::teamui::TeamUi,
     /// AI assistant: one conversation per terminal tab.
     pub chats: HashMap<u64, crate::ai::Chat>,
     pub ai_open: bool,
@@ -423,6 +425,7 @@ impl App {
             cred_edit: None,
             vault_declined: false,
             lock_screen: false,
+            team_ui: Default::default(),
             chats: HashMap::new(),
             ai_open: false,
             ai_key: String::new(),
@@ -474,7 +477,11 @@ impl App {
             app.dirty = true;
         }
         let preview_lock = std::env::args().any(|a| a == "--show") && std::env::args().any(|a| a == "lock");
-        if (crate::vault::exists() && app.store.settings.master_prompt == "startup" && app.screenshot.is_none()) || preview_lock {
+        // a vault without a master password is open from the start, without a question
+        if app.screenshot.is_none() {
+            app.auto_unlock();
+        }
+        if (crate::vault::exists() && app.vault.is_none() && app.store.settings.master_prompt == "startup" && app.screenshot.is_none()) || preview_lock {
             app.lock_screen = true;
         }
         if std::env::args().any(|a| a == "--dark") {
@@ -501,12 +508,13 @@ impl App {
                     cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_page"), 3u8));
                 }
                 Some("settings") => app.win.settings = true,
-                Some(v @ ("settings-look" | "settings-terminal" | "settings-security" | "settings-ai")) => {
+                Some(v @ ("settings-look" | "settings-terminal" | "settings-security" | "settings-ai" | "settings-team")) => {
                     app.win.settings = true;
                     let area = match v {
                         "settings-look" => 1u8,
                         "settings-terminal" => 2,
                         "settings-security" => 4,
+                        "settings-team" => 6,
                         _ => 5,
                     };
                     cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_page"), area));
@@ -1133,6 +1141,10 @@ impl App {
                         }
                     }
                 }
+                // a session taken over from a team is replaced at the next sync: not changed here
+                Action::EditSession(Some(i), _) if self.store.sessions.get(i).is_some_and(|s| !s.team.is_empty()) => {
+                    self.win.error = Some(crate::i18n::t("team.readonly").into());
+                }
                 Action::EditSession(idx, kind) => {
                     let s = match idx {
                         Some(i) => self.store.sessions.get(i).cloned().unwrap_or_default(),
@@ -1147,6 +1159,11 @@ impl App {
                     self.editor = Some(Editor::open(idx, s));
                 }
                 Action::DeleteSessions(at) => {
+                    let all = at.len();
+                    let at: Vec<usize> = at.into_iter().filter(|&i| self.store.sessions.get(i).is_some_and(|s| s.team.is_empty())).collect();
+                    if at.len() < all {
+                        self.win.error = Some(crate::i18n::t("team.readonly").into());
+                    }
                     // an open editor keeps editing its own session (or closes when it was deleted)
                     if let Some(i) = self.editor.as_ref().and_then(|e| e.index) {
                         match crate::marks::index_after_delete(i, &at) {
@@ -1168,6 +1185,11 @@ impl App {
                 Action::DuplicateSession(i) => {
                     if let Some(mut s) = self.store.sessions.get(i).cloned() {
                         s.name = crate::i18n::tf("app.session_copy", &[("name", &s.display_name())]);
+                        // the copy of a team session is the person's own, outside the team's folders
+                        if !s.team.is_empty() {
+                            s.team.clear();
+                            s.folder.clear();
+                        }
                         self.store.sessions.insert(i + 1, s);
                         // an open editor keeps editing its own session
                         if let Some(e) = self.editor.as_mut() {
@@ -1842,6 +1864,7 @@ impl eframe::App for App {
         self.file_questions(&ctx);
         self.session_editor(&ctx);
         self.vault_step();
+        self.team_step();
         self.flush_pending_vault();
         self.password_windows(&ctx);
         self.agents_step();

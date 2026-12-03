@@ -35,6 +35,8 @@ mod sshlogin;
 mod agent;
 mod agentui;
 mod store;
+mod team;
+mod teamui;
 mod term;
 mod theme;
 mod pwui;

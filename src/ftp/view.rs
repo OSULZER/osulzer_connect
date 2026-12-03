@@ -5,6 +5,7 @@ use crate::ftp::dialogs::{self, Dialog};
 use crate::ftp::local::{self, exact_size, fmt_time, human_size};
 use crate::ftp::model::Site;
 use crate::ftp::remote::{self, Entry, LogKind};
+use crate::ftp::trail::Trail;
 use crate::ftp::session::{lock, Cmd, ConnState, Direction, Globals, ItemState, Tab};
 use crate::i18n::{t, tf};
 use crate::theme;
@@ -90,18 +91,47 @@ fn by_key<'a, K: Ord>(v: Vec<&'a Entry>, asc: bool, key: impl Fn(&'a Entry) -> K
     keyed.into_iter().map(|(_, e)| e).collect()
 }
 
+/// The server list shows `new` instead of `old`. A step back or forward that was asked for and
+/// led there moves through the history; anything else is a newly opened folder. The folder
+/// before the first listing (no name yet) is no step.
+fn remote_moved(trail: &mut Trail<String>, asked: Option<(bool, String)>, old: &String, new: &String) {
+    match asked {
+        Some((forward, target)) if &target == new => {
+            trail.step(forward, old);
+        }
+        _ if old.is_empty() => {}
+        _ => trail.visited(old, new),
+    }
+}
+
+/// The mouse's back (false) or forward (true) button was pressed just now, and where.
+fn step_pressed(ui: &egui::Ui) -> Option<(bool, egui::Pos2)> {
+    ui.input(|i| {
+        let forward = if i.pointer.button_pressed(egui::PointerButton::Extra1) {
+            false
+        } else if i.pointer.button_pressed(egui::PointerButton::Extra2) {
+            true
+        } else {
+            return None;
+        };
+        i.pointer.interact_pos().map(|pos| (forward, pos))
+    })
+}
+
 /// The folder on this computer shown on the left.
 pub struct LocalSide {
     pub dir: PathBuf,
     pub entries: Vec<Entry>,
     error: Option<String>,
     view: ListView,
+    /// Back and forward through the folders shown here.
+    trail: Trail<PathBuf>,
 }
 
 impl LocalSide {
     fn new(dir: PathBuf, hidden: bool) -> Self {
         let dir = local::normalize(&dir);
-        let mut s = LocalSide { dir, entries: vec![], error: None, view: ListView::default() };
+        let mut s = LocalSide { dir, entries: vec![], error: None, view: ListView::default(), trail: Trail::default() };
         s.reload(hidden);
         s
     }
@@ -120,8 +150,19 @@ impl LocalSide {
         let names: HashSet<&String> = self.entries.iter().map(|e| &e.name).collect();
         self.view.selected.retain(|n| names.contains(n));
     }
+    /// Opens a folder: a step in the list's history.
     fn cd(&mut self, dir: PathBuf, hidden: bool) {
         let dir = local::normalize(&dir);
+        self.trail.visited(&self.dir, &dir);
+        self.show(dir, hidden);
+    }
+    /// One step back (or `forward`) through the folders shown here, if there is one.
+    fn step(&mut self, forward: bool, hidden: bool) {
+        if let Some(dir) = self.trail.step(forward, &self.dir) {
+            self.show(dir, hidden);
+        }
+    }
+    fn show(&mut self, dir: PathBuf, hidden: bool) {
         self.dir = dir;
         self.view.selected.clear();
         self.view.anchor = None;
@@ -148,6 +189,8 @@ pub enum FileEvent {
 pub enum Act {
     Open(Side, Entry),
     Up(Side),
+    /// One step back (false) or forward (true) through the folders the list has shown.
+    Step(Side, bool),
     Goto(Side, String),
     Transfer(Side, Vec<Entry>),
     /// Transfer into a sub-folder of the other side's open folder (dropped onto a folder).
@@ -205,6 +248,10 @@ pub struct FileTab {
     remote_error: Option<String>,
     remote_version: u64,
     history: Vec<String>,
+    /// Back and forward through the server folders shown.
+    remote_trail: Trail<String>,
+    /// A step back or forward that was asked of the server: (forward, the folder it leads to).
+    remote_step: Option<(bool, String)>,
     drag: Option<(Side, Vec<Entry>)>,
     drop_dir: Option<(Side, String)>,
     pane_rects: [egui::Rect; 2],
@@ -326,6 +373,8 @@ impl FileTab {
             remote_error: None,
             remote_version: 0,
             history: vec![],
+            remote_trail: Trail::default(),
+            remote_step: None,
             drag: None,
             drop_dir: None,
             pane_rects: [egui::Rect::NOTHING; 2],
@@ -474,7 +523,8 @@ impl FileTab {
         self.remote_entries = s.remote_entries.clone().unwrap_or_default();
         self.remote_error = s.remote_error.clone();
         if self.remote_dir != s.remote_dir {
-            self.remote_dir = s.remote_dir.clone();
+            let old = std::mem::replace(&mut self.remote_dir, s.remote_dir.clone());
+            remote_moved(&mut self.remote_trail, self.remote_step.take(), &old, &self.remote_dir);
             self.remote_view.selected.clear();
             self.remote_view.anchor = None;
             self.remote_view.filter.clear();
@@ -483,6 +533,11 @@ impl FileTab {
                 if self.history.len() > 30 {
                     self.history.remove(0);
                 }
+            }
+        } else if self.remote_error.is_some() {
+            // the folder a step led to cannot be shown: it is left out of the history
+            if let Some((forward, _)) = self.remote_step.take() {
+                self.remote_trail.forget(forward);
             }
         }
         self.remote_view.path_edit = self.remote_dir.clone();
@@ -647,6 +702,14 @@ impl FileTab {
                 self.focus = Side::Remote;
             }
         }
+        // the mouse's back and forward buttons step through the folders of the list under it
+        if let Some((forward, pos)) = step_pressed(ui) {
+            if self.dialog.is_none() && self.pane_rects[0].contains(pos) {
+                acts.push(Act::Step(Side::Local, forward));
+            } else if self.dialog.is_none() && self.pane_rects[1].contains(pos) {
+                acts.push(Act::Step(Side::Remote, forward));
+            }
+        }
         ui.scope_builder(egui::UiBuilder::new().max_rect(queue_rect.shrink2(Vec2::new(6.0, 2.0))), |ui| {
             ui.set_clip_rect(queue_rect.intersect(ui.clip_rect()));
             crate::ftp::queue::queue_panel(ui, &self.tab, &mut self.queue);
@@ -667,6 +730,11 @@ impl FileTab {
             self.frames += 1;
         }
         let mut acts: Vec<Act> = vec![];
+        if let Some((forward, pos)) = step_pressed(ui) {
+            if self.dialog.is_none() && ui.max_rect().contains(pos) {
+                acts.push(Act::Step(Side::Remote, forward));
+            }
+        }
         let state = lock(&self.tab.shared).state();
         ui.horizontal(|ui| {
             if ui.small_button("⬆").on_hover_text(t("ftp.ui.pane.parent")).clicked() {
@@ -1156,6 +1224,14 @@ impl FileTab {
                     self.local.cd(up, hidden);
                 }
                 Act::Up(Side::Remote) => self.tab.send(Cmd::List(remote::parent(&self.remote_dir))),
+                Act::Step(Side::Local, forward) => self.local.step(forward, hidden),
+                Act::Step(Side::Remote, forward) => {
+                    // the history moves when the server shows the folder (sync_remote)
+                    if let Some(dir) = self.remote_trail.next(forward).cloned() {
+                        self.remote_step = Some((forward, dir.clone()));
+                        self.tab.send(Cmd::List(dir));
+                    }
+                }
                 Act::Goto(Side::Local, p) => self.local.cd(PathBuf::from(p.trim()), hidden),
                 Act::Goto(Side::Remote, p) => {
                     let p = p.trim();
@@ -2047,6 +2123,45 @@ fn list_keys(ui: &mut egui::Ui, arranged: &[&Entry], view: &mut ListView, side: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_server_list_steps_back_and_forward_through_its_folders() {
+        let s = |x: &str| x.to_string();
+        let mut t = Trail::default();
+        // the first listing is no step
+        remote_moved(&mut t, None, &s(""), &s("/"));
+        assert_eq!(t.next(false), None);
+        remote_moved(&mut t, None, &s("/"), &s("/www"));
+        remote_moved(&mut t, None, &s("/www"), &s("/www/img"));
+        // back was asked for and the server shows that folder: the way forward is kept
+        assert_eq!(t.next(false), Some(&s("/www")));
+        remote_moved(&mut t, Some((false, s("/www"))), &s("/www/img"), &s("/www"));
+        assert_eq!((t.next(false), t.next(true)), (Some(&s("/")), Some(&s("/www/img"))));
+        remote_moved(&mut t, Some((true, s("/www/img"))), &s("/www"), &s("/www/img"));
+        assert_eq!((t.next(false), t.next(true)), (Some(&s("/www")), None));
+        // another folder arrived than the step asked for: a newly opened folder
+        remote_moved(&mut t, Some((false, s("/www"))), &s("/www/img"), &s("/etc"));
+        assert_eq!((t.next(false), t.next(true)), (Some(&s("/www/img")), None));
+    }
+
+    #[test]
+    fn the_local_list_steps_back_and_forward_through_its_folders() {
+        let base = std::env::temp_dir().join(format!("osulzer-connect-trail-{}", std::process::id()));
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut l = LocalSide::new(base.clone(), false);
+        let start = l.dir.clone();
+        l.cd(sub.clone(), false);
+        let inner = l.dir.clone();
+        assert_ne!(start, inner);
+        l.step(false, false);
+        assert_eq!(l.dir, start);
+        l.step(false, false);
+        assert_eq!(l.dir, start, "nothing further back");
+        l.step(true, false);
+        assert_eq!(l.dir, inner);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn a_shift_range_never_reaches_past_the_list() {

@@ -11,6 +11,8 @@ weit, wie Sie es erlauben, und jeder Zugriff steht im Protokoll.
 
 Ein kostenloses Werkzeug von [OSULZER](https://www.osulzer.at) für Windows, macOS und Linux.
 
+Alles im Detail: das [Handbuch](docs/manual.de.md).
+
 ## Funktionen
 
 - **Sessions in Tabs:** SSH, lokales Terminal, WSL, SFTP, FTP und FTPS, Remote Desktop (RDP, direkt
@@ -26,6 +28,9 @@ Ein kostenloses Werkzeug von [OSULZER](https://www.osulzer.at) für Windows, mac
   Ihren gespeicherten FTP-, SFTP- und SSH-Servern. Jeder Schlüssel hat eigene Server und Rechte
   (lesen, hochladen, überschreiben, umbenennen, löschen, Rechte ändern), und jeder Zugriff steht im
   Protokoll
+- **Team-Verbindungen:** Ein Computer gibt Session-Ordner (oder alle Sessions) über eine
+  verschlüsselte Datei auf einem Netzlaufwerk oder in einem Cloud-Ordner frei; die anderen
+  übernehmen sie mit einem Team-Passwort und bleiben auf dem aktuellen Stand
 - **KI-Assistent** neben dem Terminal: Er sieht die letzte Ausgabe, schlägt Befehle vor und führt sie
   aus, wenn Sie zustimmen (jede OpenAI-kompatible API, Anthropic oder Claude Code)
 - **Geteilte Ansicht** und ein eingebauter Texteditor mit Syntaxfarben und Suche
@@ -76,7 +81,8 @@ Jedes Update wird vor dem Installieren gegen eine Signatur geprüft.
    und Passwort eingeben. **Speichern und verbinden** legt die Session an und öffnet sie in einem Tab.
 2. Wenn zum ersten Mal ein Passwort gespeichert wird, fragt Connect nach einem **Master-Passwort**.
    Es schützt den Tresor; ohne es kann niemand die gespeicherten Passwörter lesen, und es lässt sich
-   nicht wiederherstellen.
+   nicht wiederherstellen. Wer nie gefragt werden möchte, wählt im Passwort-Manager **nie (kein
+   Master-Passwort)**: Die Passwörter sind dann immer verfügbar, aber nicht mehr geschützt.
 3. Sessions in Ordner sortieren: **Ordner** legt einen an, und Sessions lassen sich in einen anderen
    Ordner ziehen. Ein Doppelklick öffnet eine Session, ein zweiter langsamer Klick benennt sie um.
 
@@ -90,6 +96,18 @@ pausieren. Eine SSH-Session zeigt die Dateien desselben Servers in der Seitenlei
 **Beides** Terminal und Dateien zusammen.
 
 <img src="docs/images/screenshot-files.png" width="800" alt="Die Dateiansicht: lokale Dateien und Serverdateien nebeneinander, darunter die Warteschlange mit einem laufenden Upload">
+
+## Team-Verbindungen
+
+Unter **Einstellungen → Team** gibt ein Computer Verbindungen frei: einen Namen für das Team wählen,
+einen Ort für die Team-Datei, den alle erreichen, ein Team-Passwort und entweder alle Verbindungen
+oder bestimmte Ordner. Connect hält diese Datei aktuell. Auf den anderen Computern tragen Sie unter
+**Team-Verbindungen übernehmen** die Datei und das Team-Passwort ein: Die Verbindungen des Teams
+erscheinen in einem eigenen Ordner und werden beim Start und alle fünf Minuten abgeglichen. Dort
+lassen sie sich nicht ändern; Ihre eigenen Verbindungen bleiben unberührt.
+
+Jeder Computer, der ein Team übernimmt, bekommt die echten Passwörter in den eigenen Tresor. Geben
+Sie nur frei, was alle nutzen dürfen.
 
 ## Zugriff für Agenten
 

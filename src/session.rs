@@ -154,6 +154,10 @@ pub struct Session {
     pub lock_title: bool,
     /// Name of saved credentials (user + password from the vault) to log in with.
     pub credential: String,
+    /// The id of the team this session was taken over from (empty: the person's own). Such a
+    /// session is replaced at every sync and cannot be changed here.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub team: String,
 }
 
 impl Default for Session {
@@ -197,6 +201,7 @@ impl Default for Session {
             start_in: "Normal tab".into(),
             lock_title: false,
             credential: String::new(),
+            team: String::new(),
         }
     }
 }

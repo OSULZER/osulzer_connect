@@ -96,7 +96,7 @@ impl Default for Settings {
         Settings {
             language: "system".into(),
             dark: false,
-            font_size: 13.5,
+            font_size: crate::settingsui::FONT_DEFAULT,
             shell: String::new(),
             home_dir: String::new(),
             term_type: "xterm-256color".into(),
@@ -224,6 +224,8 @@ pub struct Store {
     /// Sessions open when the app was last closed ("Recover previous sessions").
     #[serde(deserialize_with = "known_sessions")]
     pub last_open: Vec<Session>,
+    /// Team connections: what this computer shares and what it takes over.
+    pub team: crate::team::TeamState,
 }
 
 /// A session list from the settings file without the sessions the app can no longer read, such as

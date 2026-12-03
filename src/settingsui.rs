@@ -7,13 +7,14 @@ use crate::theme;
 
 /// The areas of the settings window, in the order of the side list: number, sign, the keys of
 /// name and explanation, and whether a new part of the list starts here (the key of its heading).
-pub const AREAS: [(u8, &str, &str, &str, Option<&str>); 6] = [
+pub const AREAS: [(u8, &str, &str, &str, Option<&str>); 7] = [
     (0, "⚙", "set.area.general", "set.area.general_sub", Some("set.nav.program")),
     (1, "🎨", "set.area.look", "set.area.look_sub", None),
     (2, "⌨", "set.area.terminal", "set.area.terminal_sub", None),
     (3, "🔌", "set.area.connections", "set.area.connections_sub", Some("set.nav.connect")),
     (4, "🔑", "set.area.security", "set.area.security_sub", None),
     (5, "💬", "set.area.ai", "set.area.ai_sub", None),
+    (6, "👥", "set.area.team", "set.area.team_sub", None),
 ];
 
 /// Whether what is typed into the search field finds a setting: every typed word occurs in one
@@ -37,6 +38,63 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, how);
     ui.painter().circle_filled(egui::pos2(x, rect.center().y), 7.0, Color32::WHITE);
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The smallest and largest size the terminal's font may have as the default.
+pub const FONT_SIZES: (f32, f32) = (8.0, 28.0);
+/// The size a fresh installation starts with.
+pub const FONT_DEFAULT: f32 = 13.5;
+
+/// The default font size after a step of `d` points, kept between the limits.
+pub fn font_stepped(size: f32, d: f32) -> f32 {
+    (size + d).clamp(FONT_SIZES.0, FONT_SIZES.1)
+}
+
+/// Minus, the size and plus for the terminal's default font size (laid out right to left), and
+/// a way back to the size a fresh installation has.
+pub fn font_stepper(ui: &mut egui::Ui, size: &mut f32, reset_tip: &str) {
+    let p = theme::pal();
+    let step = |ui: &mut egui::Ui, sign: &str, d: f32, size: &mut f32| {
+        let can = font_stepped(*size, d) != *size;
+        if ui.add_enabled(can, egui::Button::new(RichText::new(sign).size(16.0).strong()).min_size(Vec2::new(30.0, 26.0))).clicked() {
+            *size = font_stepped(*size, d);
+        }
+    };
+    step(ui, "+", 1.0, size);
+    let text = if size.fract() == 0.0 { format!("{size:.0} pt") } else { format!("{size:.1} pt") };
+    ui.add_sized([58.0, 26.0], egui::Label::new(RichText::new(text).strong().color(p.text)));
+    step(ui, "−", -1.0, size);
+    if *size != FONT_DEFAULT && ui.small_button("↺").on_hover_text(reset_tip).clicked() {
+        *size = FONT_DEFAULT;
+    }
+}
+
+/// A few made-up terminal lines in the terminal's font and colours at `size`: what a newly
+/// opened terminal looks like.
+pub fn terminal_preview(ui: &mut egui::Ui, size: f32) {
+    let pal = crate::term::Palette::standard();
+    let font = egui::FontId::monospace(size);
+    let row = ui.fonts_mut(|f| f.row_height(&font));
+    let (green, blue) = (pal.ansi[10], pal.ansi[12]);
+    let lines: [&[(&str, Color32)]; 4] = [
+        &[("user@server", green), (":", pal.fg), ("~", blue), ("$ ls -l", pal.fg)],
+        &[("drwxr-xr-x 4 user user 4096 Dec  3 10:12 ", pal.fg), ("projects", blue)],
+        &[("-rw-r--r-- 1 user user  220 Dec  3 09:41 notes.txt", pal.fg)],
+        &[("user@server", green), (":", pal.fg), ("~", blue), ("$ ", pal.fg), ("█", pal.cursor)],
+    ];
+    // as high as the largest size needs, so the window does not jump while stepping
+    let height = (row * lines.len() as f32 + 16.0).max(96.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 6.0, pal.bg);
+    let painter = ui.painter().with_clip_rect(rect.shrink(2.0));
+    for (i, line) in lines.iter().enumerate() {
+        let mut x = rect.left() + 10.0;
+        let y = rect.top() + 8.0 + i as f32 * row;
+        for (text, color) in line.iter() {
+            let r = painter.text(egui::pos2(x, y), egui::Align2::LEFT_TOP, text, font.clone(), *color);
+            x = r.right();
+        }
+    }
 }
 
 /// The rows of one group. With something in the search field only the rows it finds are drawn.
@@ -155,10 +213,19 @@ mod tests {
     }
 
     #[test]
+    fn the_default_font_size_steps_by_a_point_and_stays_between_its_limits() {
+        assert_eq!(font_stepped(13.5, 1.0), 14.5);
+        assert_eq!(font_stepped(13.5, -1.0), 12.5);
+        assert_eq!(font_stepped(FONT_SIZES.1, 1.0), FONT_SIZES.1);
+        assert_eq!(font_stepped(FONT_SIZES.0 + 0.5, -1.0), FONT_SIZES.0);
+        assert!(FONT_SIZES.0 < FONT_DEFAULT && FONT_DEFAULT < FONT_SIZES.1);
+    }
+
+    #[test]
     fn every_area_has_its_own_number_and_the_list_has_two_parts() {
         let mut numbers: Vec<u8> = AREAS.iter().map(|a| a.0).collect();
         numbers.dedup();
-        assert_eq!(numbers, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(numbers, [0, 1, 2, 3, 4, 5, 6]);
         assert_eq!(AREAS.iter().filter(|a| a.4.is_some()).count(), 2);
     }
 }

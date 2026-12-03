@@ -184,8 +184,9 @@ impl App {
                 self.win.passwords = true;
                 ui.close();
             }
-            if self.vault.is_some() {
-                if ui.button(t("ui.menu.lock_vault")).clicked() {
+            if let Some(v) = &self.vault {
+                // without a master password there is nothing to lock
+                if !v.without_master() && ui.button(t("ui.menu.lock_vault")).clicked() {
                     self.vault = None;
                     self.passwords.clear();
                     ui.close();
@@ -760,6 +761,10 @@ impl App {
     }
 
     fn folder_menu(&mut self, ui: &mut egui::Ui, sub: &str) {
+        if self.store.team.owns_folder(sub) {
+            ui.label(RichText::new(t("team.folder_readonly")).weak());
+            return;
+        }
         if ui.button(t("ui.folder.new_session")).clicked() {
             let s = Session { folder: sub.to_string(), ..Default::default() };
             self.editor = Some(crate::app::Editor::open(None, s));
@@ -876,6 +881,8 @@ impl App {
         if r.drag_started_by(egui::PointerButton::Primary) {
             // one of several marked rows takes the others along
             self.drag_sessions = if self.marks.is_marked(i) { self.marks.set.iter().copied().collect() } else { vec![i] };
+            // sessions taken over from a team stay where the team put them
+            self.drag_sessions.retain(|&d| self.store.sessions.get(d).is_some_and(|s| s.team.is_empty()));
         }
         let folder = s.folder.clone();
         self.drop_target(&r.ctx, r.rect, &folder);
@@ -888,7 +895,7 @@ impl App {
             let order = self.marks_order.clone();
             self.marks.click(i, m.command, m.shift, &order);
             self.marks_active = true;
-            if crate::marks::starts_rename(only, since, m.command || m.shift) {
+            if crate::marks::starts_rename(only, since, m.command || m.shift) && self.store.sessions[i].team.is_empty() {
                 let s = &self.store.sessions[i];
                 let name = if s.name.trim().is_empty() { s.display_name() } else { s.name.clone() };
                 self.rename_session = Some((i, name, true));
@@ -1992,7 +1999,7 @@ impl App {
         let before = format!("{:?}", self.store.settings);
         let page_id = egui::Id::new("settings_page");
         let query_id = egui::Id::new("settings_query");
-        let mut page = ctx.data(|d| d.get_temp::<u8>(page_id)).unwrap_or(0).min(5);
+        let mut page = ctx.data(|d| d.get_temp::<u8>(page_id)).unwrap_or(0).min(6);
         let mut query = ctx.data(|d| d.get_temp::<String>(query_id)).unwrap_or_default();
         let mut backup_now = false;
         let mut ai_key_save = false;
@@ -2092,9 +2099,6 @@ impl App {
                                                 st.dark = false;
                                             }
                                         });
-                                        r.row(t("ui.settings.font_size"), "", |ui| {
-                                            ui.add(egui::Slider::new(&mut st.font_size, 8.0..=28.0));
-                                        });
                                         r.toggle(t("ui.settings.home_animation"), t("set.hint.stars"), &mut st.home_animation);
                                     }) as usize;
                                     found += group(ui, q, t("set.g.window"), |r| {
@@ -2105,6 +2109,11 @@ impl App {
                                     }) as usize;
                                 }
                                 2 => {
+                                    found += group(ui, q, t("ui.settings.font_size"), |r| {
+                                        r.row(t("set.font.default"), t("set.font.hint"), |ui| crate::settingsui::font_stepper(ui, &mut st.font_size, t("set.font.reset")));
+                                        let size = st.font_size;
+                                        r.block(t("set.font.preview"), |ui| crate::settingsui::terminal_preview(ui, size));
+                                    }) as usize;
                                     found += group(ui, q, t("set.g.input"), |r| {
                                         r.toggle(t("ui.settings.paste_right"), "", &mut st.paste_right_click);
                                         r.toggle(t("ui.settings.copy_select"), "", &mut st.copy_on_select);
@@ -2191,6 +2200,10 @@ impl App {
                                             }
                                         });
                                     }) as usize;
+                                }
+                                6 => {
+                                    let choices = crate::teamui::own_folders(&self.store.sessions, &self.store.folders, &self.store.team);
+                                    found += crate::teamui::settings(ui, q, &mut self.team_ui, &self.store.team, &choices, self.vault.is_some());
                                 }
                                 _ => {
                                     found += group(ui, q, t("ui.ai.section"), |r| {
@@ -2545,8 +2558,14 @@ fn session_row(ui: &mut egui::Ui, s: &Session, depth: usize, marked: bool, renam
         painter.text(f.center(), egui::Align2::CENTER_CENTER, "+F", egui::FontId::proportional(9.5), ft); // i18n-ok
         nx = f.right() + 9.0;
     }
+    // taken over from a team: a sign at the right end
+    let mut right = rect.right() - 8.0;
+    if !s.team.is_empty() {
+        painter.text(egui::pos2(right, rect.center().y), egui::Align2::RIGHT_CENTER, "👥", egui::FontId::proportional(12.0), p.weak);
+        right -= 20.0;
+    }
     if !renaming {
-        let g = painter.layout_job(one_line(s.display_name(), 13.5, p.text, rect.right() - 8.0 - nx));
+        let g = painter.layout_job(one_line(s.display_name(), 13.5, p.text, right - nx));
         painter.galley(egui::pos2(nx, rect.center().y - g.size().y / 2.0), g, p.text);
     }
     (r, nx)

@@ -2,6 +2,10 @@
 //! server) and named credentials (name, user, password).
 //! The file holds only ciphertext: key = Argon2id(master password, random salt), data sealed
 //! with AES-256-GCM.
+//!
+//! The person may do without a master password. Then the key stands in the file itself
+//! (`open_key`): the vault opens without a question, and whoever can read the file can read
+//! the passwords.
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit};
@@ -94,6 +98,9 @@ struct VaultFile {
     salt: String,
     nonce: String,
     data: String,
+    /// Without a master password: the key itself, in hex. Empty with a master password.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    open_key: String,
 }
 
 /// An unlocked vault: its contents and the key derived from the master password.
@@ -104,10 +111,12 @@ pub struct Vault {
     /// The Argon2 costs the key was derived with (memory, time, parallelism): written back
     /// with the file, so the header always matches the key that sealed it.
     cost: (u32, u32, u32),
+    /// No master password protects it: the key is written into the file.
+    open: bool,
 }
 
 /// More memory than this for the key derivation is a damaged (or hostile) file, not a setting.
-const MAX_M_COST: u32 = 1024 * 1024;
+pub(crate) const MAX_M_COST: u32 = 1024 * 1024;
 
 pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -123,8 +132,10 @@ pub(crate) fn unhex(s: &str) -> Result<Vec<u8>, String> {
 const M_COST: u32 = 19456;
 const T_COST: u32 = 2;
 const P_COST: u32 = 1;
+/// The costs a key is derived with when something is sealed anew (memory, time, parallelism).
+pub(crate) const COSTS: (u32, u32, u32) = (M_COST, T_COST, P_COST);
 
-fn derive(master: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<[u8; 32], String> {
+pub(crate) fn derive(master: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<[u8; 32], String> {
     let params = argon2::Params::new(m, t, p, Some(32)).map_err(|e| e.to_string())?;
     let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut key = [0u8; 32];
@@ -189,7 +200,48 @@ impl Vault {
         let mut salt = [0u8; 16];
         getrandom::getrandom(&mut salt).map_err(|e| e.to_string())?;
         let key = derive(master, &salt, M_COST, T_COST, P_COST)?;
-        Ok(Vault { data: VaultData::default(), key, salt, cost: (M_COST, T_COST, P_COST) })
+        Ok(Vault { data: VaultData::default(), key, salt, cost: (M_COST, T_COST, P_COST), open: false })
+    }
+
+    /// A new, empty vault without a master password (written by `save`).
+    pub fn create_without_master() -> Result<Vault, String> {
+        let mut key = [0u8; 32];
+        getrandom::getrandom(&mut key).map_err(|e| e.to_string())?;
+        Ok(Vault { data: VaultData::default(), key, salt: [0u8; 16], cost: (0, 0, 0), open: true })
+    }
+
+    /// Whether no master password protects this vault.
+    pub fn without_master(&self) -> bool {
+        self.open
+    }
+
+    /// The saved vault, if it needs no master password. None: there is none, or it needs one.
+    pub fn open_without_master() -> Option<Result<Vault, String>> {
+        let text = std::fs::read_to_string(path()).ok()?;
+        Self::open_text_without_master(&text)
+    }
+
+    fn open_text_without_master(text: &str) -> Option<Result<Vault, String>> {
+        let f: VaultFile = serde_json::from_str(text).ok()?;
+        if f.open_key.is_empty() {
+            return None;
+        }
+        Some(Self::open_text("", text))
+    }
+
+    /// From now on no master password protects the vault: sealed anew under a key that is
+    /// written into the file.
+    pub fn remove_master(&mut self) -> Result<(), String> {
+        let mut key = [0u8; 32];
+        getrandom::getrandom(&mut key).map_err(|e| e.to_string())?;
+        let before = (self.key, self.salt, self.cost, self.open);
+        (self.key, self.salt, self.cost, self.open) = (key, [0u8; 16], (0, 0, 0), true);
+        let r = self.save();
+        if r.is_err() {
+            // the file still holds the old form: stay with it
+            (self.key, self.salt, self.cost, self.open) = before;
+        }
+        r
     }
 
     pub fn open(master: &str) -> Result<Vault, String> {
@@ -208,14 +260,20 @@ impl Vault {
         if f.m_cost > MAX_M_COST {
             return Err(t("pw.vault.damaged").into());
         }
-        let key = derive(master, &salt, f.m_cost, f.t_cost, f.p_cost)?;
+        let open = !f.open_key.is_empty();
+        let key = if open {
+            let k = zeroize::Zeroizing::new(unhex(&f.open_key)?);
+            <[u8; 32]>::try_from(&k[..]).map_err(|_| t("pw.vault.damaged").to_string())?
+        } else {
+            derive(master, &salt, f.m_cost, f.t_cost, f.p_cost)?
+        };
         let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
         let nonce_v = unhex(&f.nonce)?;
         let nonce = aes_gcm::aead::Nonce::<Aes256Gcm>::try_from(&nonce_v[..]).map_err(|_| t("pw.vault.damaged").to_string())?;
         // the readable contents live only until they are parsed
         let plain = zeroize::Zeroizing::new(cipher.decrypt(&nonce, unhex(&f.data)?.as_ref()).map_err(|_| t("pw.vault.wrong_master").to_string())?);
         let data: VaultData = serde_json::from_slice(&plain).map_err(|_| t("pw.vault.damaged").to_string())?;
-        Ok(Vault { data, key, salt, cost: (f.m_cost, f.t_cost, f.p_cost) })
+        Ok(Vault { data, key, salt, cost: (f.m_cost, f.t_cost, f.p_cost), open })
     }
 
     fn seal(&self) -> Result<String, String> {
@@ -225,7 +283,8 @@ impl Vault {
         let nonce = aes_gcm::aead::Nonce::<Aes256Gcm>::try_from(&n[..]).map_err(|_| t("pw.vault.encrypt_failed").to_string())?;
         let plain = zeroize::Zeroizing::new(serde_json::to_vec(&self.data).map_err(|e| e.to_string())?);
         let ct = cipher.encrypt(&nonce, plain.as_slice()).map_err(|_| t("pw.vault.encrypt_failed").to_string())?;
-        let f = VaultFile { version: 1, kdf: "argon2id".into(), m_cost: self.cost.0, t_cost: self.cost.1, p_cost: self.cost.2, salt: hex(&self.salt), nonce: hex(&n), data: hex(&ct) };
+        let (kdf, open_key) = if self.open { ("none", hex(&self.key)) } else { ("argon2id", String::new()) };
+        let f = VaultFile { version: 1, kdf: kdf.into(), m_cost: self.cost.0, t_cost: self.cost.1, p_cost: self.cost.2, salt: hex(&self.salt), nonce: hex(&n), data: hex(&ct), open_key };
         serde_json::to_string_pretty(&f).map_err(|e| e.to_string())
     }
 
@@ -238,6 +297,9 @@ impl Vault {
     pub fn change_master(&mut self, master: &str) -> Result<(), String> {
         getrandom::getrandom(&mut self.salt).map_err(|e| e.to_string())?;
         self.key = derive(master, &self.salt, M_COST, T_COST, P_COST)?;
+        // a vault that had no master password has one from now on
+        self.cost = (M_COST, T_COST, P_COST);
+        self.open = false;
         self.save()
     }
 
@@ -302,11 +364,48 @@ mod tests {
         // so the next save must write those costs again, not this build's
         let salt = [7u8; 16];
         let cost = (8192, 1, 1);
-        let old = Vault { data: VaultData::default(), key: derive("pw", &salt, cost.0, cost.1, cost.2).unwrap(), salt, cost };
+        let old = Vault { data: VaultData::default(), key: derive("pw", &salt, cost.0, cost.1, cost.2).unwrap(), salt, cost, open: false };
         let mut opened = Vault::open_text("pw", &old.seal().unwrap()).unwrap();
         opened.data.credentials.push(Credential { name: "a".into(), user: "u".into(), password: "p".into() });
         let again = Vault::open_text("pw", &opened.seal().unwrap()).unwrap();
         assert_eq!(again.credential("a").unwrap().user, "u");
+    }
+
+    #[test]
+    fn a_vault_without_a_master_password_opens_without_one() {
+        let mut v = Vault::create_without_master().unwrap();
+        assert!(v.without_master());
+        v.put(PwEntry { protocol: "SSH".into(), user: "root".into(), server: "web01".into(), port: 22, password: "s3cret".into() });
+        let text = v.seal().unwrap();
+        assert!(!text.contains("s3cret"), "the contents are still not plain text");
+        let w = Vault::open_text_without_master(&text).unwrap().unwrap();
+        assert!(w.without_master());
+        assert_eq!(w.find("SSH", "root", "web01", 22).unwrap().password, "s3cret");
+        // whatever is typed as a master password does not matter
+        assert!(Vault::open_text("anything", &text).is_ok());
+    }
+
+    #[test]
+    fn a_vault_with_a_master_password_never_opens_without_one() {
+        let v = Vault::create("correct horse").unwrap();
+        let text = v.seal().unwrap();
+        assert!(!text.contains("open_key"));
+        assert!(Vault::open_text_without_master(&text).is_none());
+        assert!(Vault::open_text_without_master("not a vault").is_none());
+    }
+
+    #[test]
+    fn setting_a_master_password_ends_the_open_form() {
+        let mut v = Vault::create_without_master().unwrap();
+        v.data.credentials.push(Credential { name: "a".into(), user: "u".into(), password: "p".into() });
+        // what change_master does, without writing the file
+        v.key = derive("neu-und-lang", &v.salt, M_COST, T_COST, P_COST).unwrap();
+        v.cost = (M_COST, T_COST, P_COST);
+        v.open = false;
+        let text = v.seal().unwrap();
+        assert!(Vault::open_text_without_master(&text).is_none());
+        assert!(Vault::open_text("falsch", &text).is_err());
+        assert_eq!(Vault::open_text("neu-und-lang", &text).unwrap().credential("a").unwrap().user, "u");
     }
 
     #[test]

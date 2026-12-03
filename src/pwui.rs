@@ -15,6 +15,8 @@ pub enum PwAction {
     ConfirmCsv,
     Csv,
     Import,
+    /// The question before the master password is given up.
+    ConfirmNoMaster,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -33,14 +35,18 @@ pub struct VaultDialog {
     pub open_after: Option<Session>,
     /// Save this password once the vault is open.
     pub save_after: Option<PwEntry>,
+    /// Opening (or creating) without a master password was tried for this window already.
+    auto_tried: bool,
+    /// When to ask for the master password from now on, once the new one is set.
+    prompt_after: Option<String>,
 }
 
 impl VaultDialog {
     pub fn unlock(open_after: Option<Session>) -> Self {
-        VaultDialog { mode: VaultMode::Unlock, pw1: String::new(), pw2: String::new(), error: String::new(), open_after, save_after: None }
+        VaultDialog { mode: VaultMode::Unlock, pw1: String::new(), pw2: String::new(), error: String::new(), open_after, save_after: None, auto_tried: false, prompt_after: None }
     }
     pub fn create(save_after: Option<PwEntry>) -> Self {
-        VaultDialog { mode: VaultMode::Create, pw1: String::new(), pw2: String::new(), error: String::new(), open_after: None, save_after }
+        VaultDialog { mode: VaultMode::Create, pw1: String::new(), pw2: String::new(), error: String::new(), open_after: None, save_after, auto_tried: false, prompt_after: None }
     }
 }
 
@@ -53,8 +59,71 @@ pub(crate) fn entry_for(s: &Session) -> PwEntry {
 }
 
 impl App {
+    /// A vault without a master password is opened without a question. True if the vault is open.
+    pub fn auto_unlock(&mut self) -> bool {
+        if self.vault.is_some() {
+            return true;
+        }
+        match Vault::open_without_master() {
+            Some(Ok(v)) => {
+                self.vault = Some(v);
+                self.vault_declined = false;
+                self.load_vault_passwords();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the person does without a master password: the open vault says so, and before
+    /// there is a vault the setting does.
+    fn master_off(&self) -> bool {
+        match &self.vault {
+            Some(v) => v.without_master(),
+            None => !vault::exists() && self.store.settings.master_prompt == "never", // i18n-ok: stored setting value
+        }
+    }
+
+    /// Without a master password the window that would ask for one has nothing to ask: the
+    /// vault is opened, or a new one is created, right away. True if that settled the window.
+    fn dialog_without_master(&mut self, d: &mut VaultDialog) -> bool {
+        if d.auto_tried {
+            return false;
+        }
+        d.auto_tried = true;
+        match d.mode {
+            VaultMode::Unlock => {
+                if !self.auto_unlock() {
+                    return false;
+                }
+                if let Some(e) = d.save_after.take() {
+                    self.store_entry(e);
+                }
+                if let Some(s) = d.open_after.take() {
+                    self.actions.push(Action::Open(s));
+                }
+                true
+            }
+            VaultMode::Create if self.master_off() => {
+                let Ok(mut v) = Vault::create_without_master() else { return false };
+                if let Some(e) = &d.save_after {
+                    v.put(e.clone());
+                }
+                if v.save().is_err() {
+                    return false;
+                }
+                d.save_after = None;
+                self.vault = Some(v);
+                self.load_vault_passwords();
+                self.log(t("pw.log.created").into());
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Copy every saved password into the passwords known to this run.
-    fn load_vault_passwords(&mut self) {
+    pub(crate) fn load_vault_passwords(&mut self) {
         if let Some(v) = &self.vault {
             for e in &v.data.passwords {
                 self.passwords.insert(entry_key(e), e.password.clone());
@@ -204,6 +273,41 @@ impl App {
                     None => self.pw_action = Some(PwAction::ConfirmCsv),
                 }
             }
+            PwAction::ConfirmNoMaster => {
+                let mut answer = None;
+                if crate::theme::escape(ctx) {
+                    answer = Some(false);
+                }
+                crate::theme::modal(egui::Id::new("no_master_warn")).show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    crate::theme::ask_header(ui, "⚠", crate::theme::pal().warn, t("pw.nomaster.title"), "");
+                    ui.add(egui::Label::new(t("pw.nomaster.warning")).wrap());
+                    match crate::theme::ask_buttons(ui, &[(t("common.cancel"), crate::theme::Btn::Plain), (t("pw.nomaster.confirm"), crate::theme::Btn::Danger)]) {
+                        Some(1) => answer = Some(true),
+                        Some(_) => answer = Some(false),
+                        None => {}
+                    }
+                });
+                match answer {
+                    Some(true) => {
+                        let done = match self.vault.as_mut() {
+                            Some(v) => v.remove_master().map_err(|e| tf("pw.error.vault_save_failed", &[("err", &e)])),
+                            None if vault::exists() => Err(t("pw.nomaster.unlock_first").to_string()),
+                            None => Ok(()),
+                        };
+                        match done {
+                            Ok(()) => {
+                                self.store.settings.master_prompt = "never".into(); // i18n-ok: stored setting value
+                                self.dirty = true;
+                                self.log(t("pw.log.master_removed").into());
+                            }
+                            Err(e) => self.win.error = Some(e),
+                        }
+                    }
+                    Some(false) => {}
+                    None => self.pw_action = Some(PwAction::ConfirmNoMaster),
+                }
+            }
             PwAction::Csv => {
                 let Some(v) = &self.vault else { return };
                 let text = crate::backup::vault_csv(&v.data);
@@ -348,6 +452,9 @@ impl App {
 
     fn vault_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.vault_dialog.take() else { return };
+        if self.dialog_without_master(&mut d) {
+            return;
+        }
         let mut done = false;
         let mut cancel = false;
         let title = match d.mode {
@@ -453,6 +560,10 @@ impl App {
                         if let Some(v) = self.vault.as_mut() {
                             match v.change_master(&d.pw1) {
                                 Ok(()) => {
+                                    if let Some(p) = d.prompt_after.take() {
+                                        self.store.settings.master_prompt = p;
+                                        self.dirty = true;
+                                    }
                                     self.log(t("pw.log.master_changed").into());
                                     return;
                                 }
@@ -535,18 +646,42 @@ impl App {
                     }
                 }
             });
-            ui.horizontal(|ui| {
+            let off = self.master_off();
+            let locked = self.vault.is_none() && vault::exists();
+            let mut pick: Option<&str> = None;
+            ui.horizontal_wrapped(|ui| {
                 ui.label(t("pw.manager.prompt"));
-                let p = &mut self.store.settings.master_prompt;
-                if ui.radio(p == "startup", t("pw.manager.prompt_startup")).clicked() { // i18n-ok: stored setting value
-                    *p = "startup".into();
-                    self.dirty = true;
+                let p = &self.store.settings.master_prompt;
+                if ui.radio(!off && p != "needed", t("pw.manager.prompt_startup")).clicked() { // i18n-ok: stored setting value
+                    pick = Some("startup"); // i18n-ok: stored setting value
                 }
-                if ui.radio(p == "needed", t("pw.manager.prompt_needed")).clicked() { // i18n-ok: stored setting value
-                    *p = "needed".into();
-                    self.dirty = true;
+                if ui.radio(!off && p == "needed", t("pw.manager.prompt_needed")).clicked() { // i18n-ok: stored setting value
+                    pick = Some("needed"); // i18n-ok: stored setting value
+                }
+                // giving up the master password re-seals the vault: it must be open for that
+                let never = ui.add_enabled(!locked, egui::RadioButton::new(off, t("pw.manager.prompt_never"))).on_hover_text(t("pw.manager.prompt_never_tip")).on_disabled_hover_text(t("pw.nomaster.unlock_first"));
+                if never.clicked() && !off {
+                    pick = Some("never"); // i18n-ok: stored setting value
                 }
             });
+            if off {
+                ui.label(RichText::new(format!("⚠ {}", t("pw.nomaster.note"))).small().color(crate::theme::pal().warn));
+            }
+            match pick {
+                Some("never") => self.pw_action = Some(PwAction::ConfirmNoMaster), // i18n-ok: stored setting value
+                // back to a master password: it is set first, the setting follows when that worked
+                Some(p) if self.vault.as_ref().is_some_and(|v| v.without_master()) => {
+                    let mut d = VaultDialog::create(None);
+                    d.mode = VaultMode::Change;
+                    d.prompt_after = Some(p.to_string());
+                    self.vault_dialog = Some(d);
+                }
+                Some(p) => {
+                    self.store.settings.master_prompt = p.to_string();
+                    self.dirty = true;
+                }
+                None => {}
+            }
             ui.separator();
             if self.vault.is_none() {
                 if vault::exists() {
@@ -577,7 +712,8 @@ impl App {
                     self.pw_selected = None;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(t("pw.manager.lock")).on_hover_text(t("pw.manager.lock_tip")).clicked() {
+                    // without a master password there is nothing to lock: it would open again by itself
+                    if !off && ui.button(t("pw.manager.lock")).on_hover_text(t("pw.manager.lock_tip")).clicked() {
                         self.vault = None;
                         self.passwords.clear();
                     }

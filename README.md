@@ -11,6 +11,8 @@ to a log.
 
 A free tool by [OSULZER](https://www.osulzer.at) for Windows, macOS and Linux.
 
+Everything in detail: the [manual](docs/manual.md).
+
 ## Features
 
 - **Sessions in tabs:** SSH, local terminal, WSL, SFTP, FTP and FTPS, remote desktop (RDP, shown in
@@ -24,6 +26,9 @@ A free tool by [OSULZER](https://www.osulzer.at) for Windows, macOS and Linux.
 - **Access keys for agents:** Claude Code, Claude Desktop and other MCP clients work with your saved
   FTP, SFTP and SSH servers. Each key has its own servers and rights (read, upload, overwrite, rename,
   delete, change permissions), and every access is written to the log
+- **Team connections:** one computer shares session folders (or all sessions) through an encrypted
+  file on a network drive or in a cloud folder; the others take them over with a team password and
+  stay in sync
 - **AI assistant** next to the terminal: it sees the recent output, proposes commands and runs them
   when you agree (any OpenAI-compatible API, Anthropic, or Claude Code)
 - **Split view** and a built-in text editor with syntax colours and search
@@ -71,7 +76,9 @@ update is checked against a signature before it is installed.
 1. Click **New** in the session list, choose the kind of connection and enter server, user name and
    password. **Save and connect** stores the session and opens it in a tab.
 2. The first time a password is saved, Connect asks for a **master password**. It protects the vault;
-   without it nobody can read the saved passwords, and it cannot be recovered.
+   without it nobody can read the saved passwords, and it cannot be recovered. If you would rather
+   never be asked, choose **never (no master password)** in the password manager: the passwords are
+   then always available, but no longer protected.
 3. Sort sessions into folders: **Folder** creates one, and sessions can be dragged into another
    folder. A double click opens a session, a second slow click renames it.
 
@@ -84,6 +91,18 @@ Transfers go into a queue, run over several connections and can be paused. An SS
 same server's files in the sidebar, or terminal and files together with **Both**.
 
 <img src="docs/images/screenshot-files.png" width="800" alt="The file view: local files and server files side by side, below them the transfer queue with an upload in progress">
+
+## Team connections
+
+Under **Settings → Team** one computer shares connections: choose a name for the team, a place for
+the team file that everyone reaches, a team password, and either all connections or certain
+folders. Connect keeps that file up to date. On the other computers enter the file and the team
+password under **Take over team connections**: the team's connections appear in a folder of their
+own and are synced at start and every five minutes. They cannot be changed there; your own
+connections stay untouched.
+
+Every computer that takes a team over gets the real passwords into its own vault. Share only what
+all of them may use.
 
 ## Access for agents
 
