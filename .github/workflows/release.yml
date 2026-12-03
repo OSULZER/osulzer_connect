@@ -1,0 +1,158 @@
+# A tag vX.Y.Z (equal to the version in Cargo.toml) tests and builds Windows, macOS and Linux, signs every
+# file (Ed25519, minisign format) and publishes the release. The program finds it through
+# https://api.github.com/repos/OSULZER/osulzer_connect/releases/latest and installs only files whose
+# signature matches the key built into src/update/sign.rs.
+# Needs the repository secret MINISIGN_SECRET_KEY (the passwordless secret key of OSULZER Connect).
+# Without it the run fails: nothing is ever published unsigned.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+# build jobs only read; only the release job may write
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag and version match
+        run: |
+          v="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $v"; exit 1; }
+      - name: Public key is set
+        run: |
+          pk="$(sed -n 's/^pub const PUBLIC_KEY: &str = "\(.*\)";/\1/p' src/update/sign.rs)"
+          test -n "$pk" && test "$pk" != "PLACEHOLDER" || { echo "PUBLIC_KEY in src/update/sign.rs is not set: installed copies could never update"; exit 1; }
+
+  windows:
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release
+      - name: Tools
+        run: cargo install rsign2 --version 0.6.7 --locked
+      - name: Sign and check against the built-in key
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          test -n "$MINISIGN_SECRET_KEY" || { echo "Secret MINISIGN_SECRET_KEY is missing"; exit 1; }
+          mkdir -p out
+          cp target/release/osulzer-connect.exe out/
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/release.key"
+          rsign sign -W -s "$RUNNER_TEMP/release.key" -t "osulzer-connect osulzer-connect.exe ${GITHUB_REF_NAME#v}" -x out/osulzer-connect.exe.minisig out/osulzer-connect.exe
+          rm -f "$RUNNER_TEMP/release.key"
+          pk="$(sed -n 's/^pub const PUBLIC_KEY: &str = "\(.*\)";/\1/p' src/update/sign.rs)"
+          rsign verify -P "$pk" -x out/osulzer-connect.exe.minisig out/osulzer-connect.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*
+
+  linux:
+    needs: check
+    # the oldest supported runner: the binary then also runs on older distributions (glibc)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev libgtk-3-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release
+      - name: Tools
+        run: cargo install rsign2 --version 0.6.7 --locked
+      - name: Sign and check against the built-in key
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          test -n "$MINISIGN_SECRET_KEY" || { echo "Secret MINISIGN_SECRET_KEY is missing"; exit 1; }
+          mkdir -p out
+          cp target/release/osulzer-connect out/osulzer-connect-linux-x86_64
+          chmod 755 out/osulzer-connect-linux-x86_64
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/release.key"
+          rsign sign -W -s "$RUNNER_TEMP/release.key" -t "osulzer-connect osulzer-connect-linux-x86_64 ${GITHUB_REF_NAME#v}" -x out/osulzer-connect-linux-x86_64.minisig out/osulzer-connect-linux-x86_64
+          rm -f "$RUNNER_TEMP/release.key"
+          pk="$(sed -n 's/^pub const PUBLIC_KEY: &str = "\(.*\)";/\1/p' src/update/sign.rs)"
+          rsign verify -P "$pk" -x out/osulzer-connect-linux-x86_64.minisig out/osulzer-connect-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: out/*
+
+  macos:
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --release
+      - name: Build app and dmg
+        run: bash macos/build-mac.sh
+      - name: Tools
+        run: cargo install rsign2 --version 0.6.7 --locked
+      - name: Sign and check against the built-in key
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          test -n "$MINISIGN_SECRET_KEY" || { echo "Secret MINISIGN_SECRET_KEY is missing"; exit 1; }
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/release.key"
+          for f in dist/*.dmg; do
+            rsign sign -W -s "$RUNNER_TEMP/release.key" -t "osulzer-connect $(basename "$f") ${GITHUB_REF_NAME#v}" -x "$f.minisig" "$f"
+          done
+          rm -f "$RUNNER_TEMP/release.key"
+          pk="$(sed -n 's/^pub const PUBLIC_KEY: &str = "\(.*\)";/\1/p' src/update/sign.rs)"
+          for f in dist/*.dmg; do
+            rsign verify -P "$pk" -x "$f.minisig" "$f"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            dist/*.dmg
+            dist/*.dmg.minisig
+
+  release:
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cargo-about
+      # the licenses of the bundled libraries; cargo-about only reads cargo metadata
+      - name: Third-party licenses
+        run: |
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+          cargo about generate about.hbs -o THIRD-PARTY-LICENSES.html
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" --title "OSULZER Connect $v" --generate-notes files/windows/* files/linux/* files/macos/* THIRD-PARTY-LICENSES.html

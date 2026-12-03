@@ -1,0 +1,7 @@
+/target/
+/target-linux/
+/.superpowers/
+/.repowise/
+/.claude/
+/.agents/
+/skills-lock.json

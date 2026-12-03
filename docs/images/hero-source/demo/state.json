@@ -1,0 +1,221 @@
+{
+ "sessions": [
+  {
+   "name": "web01 – shop",
+   "folder": "Customers/Bakery Huber",
+   "kind": "Ssh",
+   "host": "web01.example.com",
+   "user": "deploy",
+   "port": 22,
+   "sftp_browser": true
+  },
+  {
+   "name": "web02 – staging",
+   "folder": "Customers/Bakery Huber",
+   "kind": "Ssh",
+   "host": "web02.example.com",
+   "user": "deploy",
+   "port": 22,
+   "sftp_browser": true
+  },
+  {
+   "name": "Website files",
+   "folder": "Customers/Bakery Huber",
+   "kind": "Sftp",
+   "host": "web01.example.com",
+   "user": "deploy",
+   "port": 22
+  },
+  {
+   "name": "db01",
+   "folder": "Customers/Garden Centre Maier",
+   "kind": "Ssh",
+   "host": "db01.example.net",
+   "user": "admin",
+   "port": 22
+  },
+  {
+   "name": "Website (FTP)",
+   "folder": "Customers/Garden Centre Maier",
+   "kind": "Ftp",
+   "host": "ftp.example.net",
+   "user": "maier-web",
+   "port": 21
+  },
+  {
+   "name": "Office PC",
+   "folder": "Customers/Garden Centre Maier",
+   "kind": "Rdp",
+   "host": "office.example.net",
+   "user": "anna",
+   "port": 3389
+  },
+  {
+   "name": "nas",
+   "folder": "Home lab",
+   "kind": "Ssh",
+   "host": "nas.home.arpa",
+   "user": "anna",
+   "port": 22,
+   "sftp_browser": true
+  },
+  {
+   "name": "pi-hole",
+   "folder": "Home lab",
+   "kind": "Ssh",
+   "host": "pihole.home.arpa",
+   "user": "pi",
+   "port": 22
+  },
+  {
+   "name": "proxmox",
+   "folder": "Home lab",
+   "kind": "Ssh",
+   "host": "pve.home.arpa",
+   "user": "root",
+   "port": 22
+  },
+  {
+   "name": "media-pc",
+   "folder": "Home lab",
+   "kind": "Rdp",
+   "host": "media.home.arpa",
+   "user": "anna",
+   "port": 3389
+  },
+  {
+   "name": "backup01",
+   "folder": "Servers",
+   "kind": "Ssh",
+   "host": "backup01.example.org",
+   "user": "backup",
+   "port": 2222
+  },
+  {
+   "name": "mail01",
+   "folder": "Servers",
+   "kind": "Ssh",
+   "host": "mail01.example.org",
+   "user": "admin",
+   "port": 22
+  },
+  {
+   "name": "monitoring",
+   "folder": "Servers",
+   "kind": "Ssh",
+   "host": "mon.example.org",
+   "user": "admin",
+   "port": 22
+  },
+  {
+   "name": "Downloads mirror",
+   "folder": "Servers",
+   "kind": "Ftp",
+   "host": "mirror.example.org",
+   "user": "anonymous",
+   "port": 21
+  },
+  {
+   "name": "Ubuntu (WSL)",
+   "folder": "",
+   "kind": "Wsl",
+   "host": "",
+   "user": "",
+   "port": 0
+  },
+  {
+   "name": "git.example.org",
+   "folder": "",
+   "kind": "Ssh",
+   "host": "git.example.org",
+   "user": "git",
+   "port": 22
+  }
+ ],
+ "folders": [],
+ "folder_colors": {
+  "Customers": [
+   61,
+   201,
+   176
+  ],
+  "Home lab": [
+   240,
+   181,
+   74
+  ],
+  "Servers": [
+   155,
+   123,
+   255
+  ]
+ },
+ "recent": [
+  {
+   "name": "web01 – shop",
+   "folder": "Customers/Bakery Huber",
+   "kind": "Ssh",
+   "host": "web01.example.com",
+   "user": "deploy",
+   "port": 22,
+   "sftp_browser": true
+  },
+  {
+   "name": "nas",
+   "folder": "Home lab",
+   "kind": "Ssh",
+   "host": "nas.home.arpa",
+   "user": "anna",
+   "port": 22,
+   "sftp_browser": true
+  },
+  {
+   "name": "db01",
+   "folder": "Customers/Garden Centre Maier",
+   "kind": "Ssh",
+   "host": "db01.example.net",
+   "user": "admin",
+   "port": 22
+  },
+  {
+   "name": "backup01",
+   "folder": "Servers",
+   "kind": "Ssh",
+   "host": "backup01.example.org",
+   "user": "backup",
+   "port": 2222
+  },
+  {
+   "name": "Office PC",
+   "folder": "Customers/Garden Centre Maier",
+   "kind": "Rdp",
+   "host": "office.example.net",
+   "user": "anna",
+   "port": 3389
+  },
+  {
+   "name": "Website files",
+   "folder": "Customers/Bakery Huber",
+   "kind": "Sftp",
+   "host": "web01.example.com",
+   "user": "deploy",
+   "port": 22
+  }
+ ],
+ "last_open": [
+  {
+   "name": "web01 – shop",
+   "folder": "Customers/Bakery Huber",
+   "kind": "Ssh",
+   "host": "web01.example.com",
+   "user": "deploy",
+   "port": 22,
+   "sftp_browser": true
+  }
+ ],
+ "settings": {
+  "dark": true,
+  "language": "en",
+  "settings_rev": 99
+ }
+}

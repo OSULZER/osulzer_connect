@@ -1,0 +1,8 @@
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+tests/fixtures/** -text
+*.sh text eol=lf
+*.yml text eol=lf
+*.plist text eol=lf
+*.png binary
