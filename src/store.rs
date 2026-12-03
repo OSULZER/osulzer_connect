@@ -68,8 +68,6 @@ pub struct Settings {
     pub sidebar_width: f32,
     /// The filter chip above the session list: "all", "ssh", "files", "ftp" or "sftp".
     pub session_filter: String,
-    /// OSULZER FTP's servers: "" (not asked yet), "done" (taken over) or "never".
-    pub osu_ftp_import: String,
     /// What new SSH tabs with a file view show: "terminal" or "both".
     pub ssh_default_view: String,
     // File transfer (FTP/FTPS/SFTP)
@@ -139,7 +137,6 @@ impl Default for Settings {
             show_close_button: true,
             sidebar_width: 240.0,
             session_filter: "all".into(),
-            osu_ftp_import: String::new(),
             ssh_default_view: "terminal".into(),
             ftp_transfers_per_tab: 2,
             ftp_max_connections: 0,

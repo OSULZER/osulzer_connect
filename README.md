@@ -37,12 +37,16 @@ A free tool by [OSULZER](https://www.osulzer.at) for Windows, macOS and Linux.
 ## Install
 
 Download the file for your system from the [latest release](https://github.com/OSULZER/osulzer_connect/releases/latest).
-Connect is a single program without a setup. The builds are not code-signed yet.
+The builds are not code-signed yet.
 
 ### Windows
 
-1. Download `osulzer-connect.exe`, put it into a folder of your choice and start it.
+1. Download `OSULZER-Connect-<version>-Setup.exe` and run it. It installs Connect for your user
+   account, without administrator rights, with an entry in the Start menu and an uninstaller.
 2. Windows SmartScreen may warn that the app is unknown: click **More info** → **Run anyway**.
+
+Without a setup: `osulzer-connect.exe` is the whole program in one file. Put it into a folder of
+your choice and start it.
 
 SSH sessions use the OpenSSH client that comes with Windows 10 and 11.
 
@@ -54,7 +58,8 @@ SSH sessions use the OpenSSH client that comes with Windows 10 and 11.
 
 ### Linux
 
-1. Download `osulzer-connect-linux-x86_64`, then `chmod +x osulzer-connect-linux-x86_64` and start it.
+1. Download `osulzer-connect-linux-x86_64` (a single program without a setup), then
+   `chmod +x osulzer-connect-linux-x86_64` and start it.
 2. It needs GTK 3 and the OpenSSH client (`openssh-client`). Optional: `tigervnc-viewer` for VNC,
    `freerdp3-x11` for remote desktop in its own window instead of the tab.
 

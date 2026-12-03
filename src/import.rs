@@ -1,7 +1,6 @@
-//! Servers from other programs into sessions: OSULZER FTP (its store.json, once) and FileZilla
-//! (sitemanager.xml). Passwords are handed back separately, for the password vault.
+//! Servers from other programs into sessions: FileZilla (sitemanager.xml). Passwords are handed back separately, for the password vault.
 
-use crate::i18n::{t, tf};
+use crate::i18n::t;
 use crate::session::{Kind, Session};
 use std::path::PathBuf;
 
@@ -18,12 +17,12 @@ pub struct Imported {
     pub duplicates: usize,
 }
 
-/// A server as the other programs describe it.
+/// A server as the other program describes it.
 #[derive(Default)]
 struct Found {
     name: String,
     folder: String,
-    /// "Ftp", "FtpPlain", "FtpsExplicit", "FtpsImplicit" or "Sftp" (OSULZER FTP's names).
+    /// "Ftp", "FtpPlain", "FtpsExplicit", "FtpsImplicit" or "Sftp".
     protocol: String,
     host: String,
     port: u16,
@@ -88,56 +87,9 @@ impl Found {
     }
 }
 
-/// OSULZER FTP's server list, if it exists on this computer.
-pub fn osu_ftp_store_path() -> Option<PathBuf> {
-    let p = dirs::config_dir()?.join("OSULZER").join("FTP").join("store.json");
-    p.exists().then_some(p)
-}
-
 fn b64(text: &str) -> Option<String> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.decode(text.trim().as_bytes()).ok().and_then(|b| String::from_utf8(b).ok())
-}
-
-/// The servers in OSULZER FTP's store.json (folders under "OSULZER FTP").
-pub fn read_osu_ftp(text: &str) -> Result<Vec<(Session, Option<String>)>, String> {
-    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| tf("import.err.read", &[("error", &e)]))?;
-    let text_of = |s: &serde_json::Value, k: &str| s.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let num = |s: &serde_json::Value, k: &str| s.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    let flag = |s: &serde_json::Value, k: &str| s.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
-    let mut out = Vec::new();
-    for s in v.get("sites").and_then(|x| x.as_array()).into_iter().flatten() {
-        let raw = text_of(s, "password");
-        let password = match raw.strip_prefix("b64:") {
-            Some(rest) => b64(rest).unwrap_or_default(),
-            None => raw,
-        };
-        let logon = text_of(s, "logon");
-        let protocol = text_of(s, "protocol");
-        let f = Found {
-            name: text_of(s, "name"),
-            folder: text_of(s, "folder"),
-            protocol: if protocol.is_empty() { "Ftp".into() } else { protocol },
-            host: text_of(s, "host"),
-            port: num(s, "port").min(u16::MAX as u64) as u16,
-            anonymous: logon == "Anonymous",
-            user: text_of(s, "user"),
-            password,
-            key_file: if logon == "KeyFile" { text_of(s, "key_file") } else { String::new() },
-            remote_dir: text_of(s, "remote_dir"),
-            local_dir: text_of(s, "local_dir"),
-            active: text_of(s, "transfer_mode") == "Active",
-            max_transfers: num(s, "max_transfers") as u32,
-            max_connections: num(s, "max_connections") as u32,
-            accept_any_cert: flag(s, "accept_any_cert"),
-            jobs_one_by_one: flag(s, "jobs_one_by_one"),
-            comment: text_of(s, "comments"),
-        };
-        if !f.host.trim().is_empty() {
-            out.push(f.into_session("OSULZER FTP"));
-        }
-    }
-    Ok(out)
 }
 
 /// FileZilla's site file, if it exists on this computer.
@@ -171,7 +123,7 @@ fn decode_remote_dir(v: &str) -> String {
     format!("/{}", segs.join("/"))
 }
 
-/// The servers in FileZilla's sitemanager.xml (folders under "FileZilla"). Reader from OSULZER FTP.
+/// The servers in FileZilla's sitemanager.xml (folders under "FileZilla").
 pub fn read_filezilla(text: &str) -> Result<Vec<(Session, Option<String>)>, String> {
     if !text.contains("<FileZilla3") {
         return Err(t("import.err.not_filezilla").into());
@@ -311,32 +263,6 @@ mod tests {
     use super::*;
     use crate::session::Kind;
 
-    const OSU: &str = r#"{"sites":[
-        {"id":1,"name":"Kunde A","folder":"Eigene Server","protocol":"FtpsExplicit","host":"ftp.a.at","port":0,"logon":"Normal","user":"a","password":"b64:Z2VoZWlt","remote_dir":"/www","local_dir":"C:/web","transfer_mode":"Active","max_transfers":3,"max_connections":5,"accept_any_cert":true,"jobs_one_by_one":true},
-        {"id":2,"name":"","folder":"","protocol":"Sftp","host":"sftp.b.at","port":2222,"logon":"KeyFile","user":"root","password":"","key_file":"C:/k/id_ed25519"},
-        {"id":3,"name":"Anon","protocol":"Ftp","host":"pub.c.at","logon":"Anonymous"},
-        {"id":4,"name":"Implizit","protocol":"FtpsImplicit","host":"d.at","user":"d","password":"klartext"}
-    ],"settings":{}}"#;
-
-    #[test]
-    fn osu_ftp_sites_become_sessions() {
-        let found = read_osu_ftp(OSU).unwrap();
-        assert_eq!(found.len(), 4);
-        let (a, pa) = &found[0];
-        assert_eq!((a.kind, a.ftp_security.as_str(), a.name.as_str(), a.folder.as_str()), (Kind::Ftp, "explicit", "Kunde A", "OSULZER FTP/Eigene Server"));
-        assert_eq!((a.host.as_str(), a.port, a.user.as_str(), a.passive), ("ftp.a.at", 21, "a", false));
-        assert_eq!((a.remote_dir.as_str(), a.local_dir.as_str(), a.max_transfers, a.max_connections, a.accept_any_cert, a.jobs_one_by_one), ("/www", "C:/web", 3, 5, true, true));
-        assert_eq!(pa.as_deref(), Some("geheim"));
-        let (b, pb) = &found[1];
-        assert_eq!((b.kind, b.port, b.folder.as_str(), b.name.as_str(), b.private_key.as_str()), (Kind::Sftp, 2222, "OSULZER FTP", "sftp.b.at", "C:/k/id_ed25519"));
-        assert!(pb.is_none());
-        let (c, _) = &found[2];
-        assert!(c.anonymous && c.ftp_security == "auto");
-        let (d, pd) = &found[3];
-        assert_eq!((d.ftp_security.as_str(), d.port), ("implicit", 990));
-        assert_eq!(pd.as_deref(), Some("klartext"));
-    }
-
     const FZ: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <FileZilla3 version="3.66.0" platform="windows">
   <Servers>
@@ -380,11 +306,11 @@ mod tests {
 
     #[test]
     fn merge_skips_known_servers() {
-        let found = read_osu_ftp(OSU).unwrap();
+        let found = read_filezilla(FZ).unwrap();
         let first = merge(&[], found.clone());
-        assert_eq!((first.sessions.len(), first.skipped, first.passwords.len()), (4, 0, 2));
+        assert_eq!((first.sessions.len(), first.skipped, first.passwords.len()), (3, 0, 1));
         let again = merge(&first.sessions, found);
-        assert_eq!((again.sessions.len(), again.skipped, again.passwords.len()), (0, 4, 0));
+        assert_eq!((again.sessions.len(), again.skipped, again.passwords.len()), (0, 3, 0));
         // the same server twice in one file counts once
         let mut twice = read_filezilla(FZ).unwrap();
         twice.push(twice[0].clone());
@@ -400,12 +326,12 @@ mod tests {
 
     #[test]
     fn known_servers_still_bring_their_passwords_and_file_duplicates_count_apart() {
-        let found = read_osu_ftp(OSU).unwrap();
+        let found = read_filezilla(FZ).unwrap();
         let first = merge(&[], found.clone());
         let again = merge(&first.sessions, found);
         // passwords of servers that are sessions already, for the vault (only where it has none)
-        assert_eq!(again.known_passwords.len(), 2);
-        assert_eq!(again.known_passwords[0].0.name, "Kunde A");
+        assert_eq!(again.known_passwords.len(), 1);
+        assert_eq!(again.known_passwords[0].0.name, "Kunde & Co");
         let mut twice = read_filezilla(FZ).unwrap();
         twice.push(twice[0].clone());
         let r = merge(&[], twice);
@@ -414,8 +340,6 @@ mod tests {
 
     #[test]
     fn broken_input_is_an_error() {
-        assert!(read_osu_ftp("{kaputt").is_err());
-        assert!(read_osu_ftp(r#"{"settings":{}}"#).unwrap().is_empty());
         assert!(read_filezilla("not xml at all").is_err());
     }
 }

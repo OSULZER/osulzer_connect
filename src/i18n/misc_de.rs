@@ -125,14 +125,6 @@ pub(crate) static T: &[(&str, &str)] = &[
     // Import (importui.rs)
     ("import.done", "{n} Server aus {path} übernommen ({skipped} waren schon vorhanden)."),
     ("import.log.vault", "{n} übernommene Passwörter im Passwort-Tresor gespeichert"),
-    ("import.prompt.title", "Server aus OSULZER FTP übernehmen?"),
-    ("import.prompt.text", "OSULZER Connect hat auf diesem Computer {n} Server von OSULZER FTP gefunden. Sie werden zu Sessions im Ordner „OSULZER FTP“."),
-    ("import.prompt.known", "{n} davon sind schon Sessions und werden ausgelassen."),
-    ("import.prompt.vault", "Ihre Passwörter kommen in den Passwort-Tresor (er wird dafür geöffnet oder angelegt)."),
-    ("import.prompt.yes", "Übernehmen"),
-    ("import.prompt.later", "Später"),
-    ("import.prompt.never", "Nie"),
-    ("import.menu.osu_ftp", "Server aus OSULZER FTP übernehmen"),
     ("import.menu.filezilla", "FileZilla-Server importieren…"),
     // Import (importui.rs)
     ("import.duplicates", "{n} Server standen doppelt in der Datei und wurden einmal übernommen."),

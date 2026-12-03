@@ -194,7 +194,7 @@ pub fn home() -> PathBuf {
 /// Opens a file with the program Windows (or the desktop) uses for it.
 pub fn open_with_default(p: &Path) -> Result<(), String> {
     #[cfg(windows)]
-    let r = std::process::Command::new("cmd").args(["/C", "start", ""]).arg(p).spawn();
+    let r = crate::console::quiet(std::process::Command::new("cmd").args(["/C", "start", ""]).arg(p)).spawn();
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg(p).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]

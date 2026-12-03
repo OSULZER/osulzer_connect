@@ -27,7 +27,8 @@ und installiert nur Dateien, deren minisign-Signatur zum eingebauten öffentlich
        git push github v0.2.0
 
 3. Der Workflow **Release** prüft Tag = Version und den eingebauten Schlüssel, testet und baut
-   Windows (`osulzer-connect.exe`), Linux (`osulzer-connect-linux-x86_64`) und macOS
+   Windows (`osulzer-connect.exe` und das Setup `OSULZER-Connect-<version>-Setup.exe`, gebaut mit
+   Inno Setup aus `windows/installer.iss`), Linux (`osulzer-connect-linux-x86_64`) und macOS
    (`OSULZER-Connect-<version>.dmg`), signiert jede Datei (`.minisig`, mit dem vertrauenswürdigen Kommentar `osulzer-connect <Dateiname> <Version>`, den das Programm prüft), prüft die Signatur gegen den
    Schlüssel im Programm und veröffentlicht den Release mit automatisch erzeugten Notizen und der Liste
    der Fremdlizenzen (`THIRD-PARTY-LICENSES.html`, aus `about.toml` und `about.hbs`).
@@ -42,4 +43,9 @@ und installiert nur Dateien, deren minisign-Signatur zum eingebauten öffentlich
   `.old` liegen); macOS öffnet die Release-Seite.
 - Die Mac-App ist nur ad hoc signiert (beim ersten Start Rechtsklick → Öffnen). Mit Apple-
   Entwicklerkonto `SIGN_ID` und `NOTARY_PROFILE` setzen, siehe `macos/build-mac.sh`.
+- Das Windows-Setup installiert nur für das eigene Benutzerkonto (nach
+  `%LOCALAPPDATA%\Programs\OSULZER Connect`), damit das eingebaute Update die Programmdatei ersetzen
+  darf. Das Update lädt weiterhin `osulzer-connect.exe`, nicht das Setup.
+- Lokal das Setup bauen: `cargo build --release`, dann
+  `ISCC.exe /DAppVersion=<version> windows\installer.iss` (schreibt nach `out\`).
 - Lokal auf einem Mac bauen: `bash macos/build-mac.sh` (`--native` nur für den eigenen Prozessor).

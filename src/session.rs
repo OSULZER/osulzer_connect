@@ -546,7 +546,7 @@ impl Session {
 /// Open a file, folder or address with the desktop's default program.
 pub fn open_with_desktop(target: &str) -> Result<(), String> {
     let r = if cfg!(windows) {
-        std::process::Command::new("cmd").args(["/C", "start", "", target]).spawn()
+        crate::console::quiet(std::process::Command::new("cmd").args(["/C", "start", "", target])).spawn()
     } else if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(target).spawn()
     } else {

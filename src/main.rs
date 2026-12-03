@@ -9,9 +9,14 @@
 //!   mcp                       MCP server (stdio) for agents such as Claude Code
 //!   ftp <command> ...         files on saved servers with an access key (see `ftp --help`)
 
+// The released Windows program is a window program: no console window opens beside it. The
+// development build keeps its console for what it prints.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod ai;
 mod app;
 mod connui;
+mod console;
 mod control;
 mod debuglog;
 mod diag;
@@ -43,6 +48,10 @@ mod i18n;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // started with arguments from a console: what the command line modes print goes there
+    if args.len() > 1 {
+        console::attach_to_parent();
+    }
     // Command line remote control and the MCP server talk to the running app; no window.
     match args.get(1).map(|s| s.as_str()) {
         Some("ctl") => std::process::exit(control::cli(&args[2..])),

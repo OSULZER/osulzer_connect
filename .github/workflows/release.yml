@@ -41,6 +41,15 @@ jobs:
         run: cargo build --release
       - name: Tools
         run: cargo install rsign2 --version 0.6.7 --locked
+      # the installer wraps the program just built; it lands in out/
+      - name: Installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $v = "$env:GITHUB_REF_NAME".TrimStart("v")
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "out\OSULZER-Connect-$v-Setup.exe")) { Write-Error "the installer was not written"; exit 1 }
       - name: Sign and check against the built-in key
         shell: bash
         env:
@@ -50,10 +59,15 @@ jobs:
           mkdir -p out
           cp target/release/osulzer-connect.exe out/
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/release.key"
-          rsign sign -W -s "$RUNNER_TEMP/release.key" -t "osulzer-connect osulzer-connect.exe ${GITHUB_REF_NAME#v}" -x out/osulzer-connect.exe.minisig out/osulzer-connect.exe
+          setup="OSULZER-Connect-${GITHUB_REF_NAME#v}-Setup.exe"
+          for f in osulzer-connect.exe "$setup"; do
+            rsign sign -W -s "$RUNNER_TEMP/release.key" -t "osulzer-connect $f ${GITHUB_REF_NAME#v}" -x "out/$f.minisig" "out/$f"
+          done
           rm -f "$RUNNER_TEMP/release.key"
           pk="$(sed -n 's/^pub const PUBLIC_KEY: &str = "\(.*\)";/\1/p' src/update/sign.rs)"
-          rsign verify -P "$pk" -x out/osulzer-connect.exe.minisig out/osulzer-connect.exe
+          for f in osulzer-connect.exe "$setup"; do
+            rsign verify -P "$pk" -x "out/$f.minisig" "out/$f"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: windows

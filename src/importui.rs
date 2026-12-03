@@ -1,19 +1,11 @@
-//! Taking over servers from OSULZER FTP and FileZilla: the one-time question at start, the
-//! menu actions, and the passwords that wait for the password vault.
+//! Taking over servers from FileZilla: the menu action, and the passwords that wait for the
+//! password vault.
 
 use crate::app::App;
-use crate::i18n::{t, tf};
+use crate::i18n::tf;
 use crate::import;
 use crate::pwui::VaultDialog;
 use crate::vault::{self, PwEntry};
-use eframe::egui;
-
-/// Where an import comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    OsuFtp,
-    FileZilla,
-}
 
 /// An imported password and whether its server was a session already (then it only fills a gap).
 pub type Pending = (PwEntry, bool);
@@ -40,30 +32,13 @@ pub fn put_imported(v: &mut vault::Vault, known: &mut std::collections::HashMap<
     n
 }
 
-fn read(src: Source, path: &std::path::Path) -> Result<Vec<(crate::session::Session, Option<String>)>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| tf("import.err.read", &[("error", &e)]))?;
-    match src {
-        Source::OsuFtp => import::read_osu_ftp(&text),
-        Source::FileZilla => import::read_filezilla(&text),
-    }
-}
-
 impl App {
-    /// Takes over the servers of OSULZER FTP or FileZilla (found by itself, or picked by the person).
-    pub fn import_from(&mut self, src: Source) {
-        let found = match src {
-            Source::OsuFtp => import::osu_ftp_store_path(),
-            Source::FileZilla => import::filezilla_path(),
-        };
-        let path = found.or_else(|| {
-            let (name, ext) = match src {
-                Source::OsuFtp => ("store.json", "json"),
-                Source::FileZilla => ("sitemanager.xml", "xml"),
-            };
-            rfd::FileDialog::new().add_filter(name, &[ext]).pick_file()
-        });
+    /// Takes over FileZilla's servers (its file is found by itself, or picked by the person).
+    pub fn import_filezilla(&mut self) {
+        let path = import::filezilla_path().or_else(|| rfd::FileDialog::new().add_filter("sitemanager.xml", &["xml"]).pick_file());
         let Some(path) = path else { return };
-        let found = match read(src, &path) {
+        let found = std::fs::read_to_string(&path).map_err(|e| tf("import.err.read", &[("error", &e)])).and_then(|text| import::read_filezilla(&text));
+        let found = match found {
             Ok(f) => f,
             Err(e) => {
                 self.win.error = Some(e);
@@ -81,9 +56,6 @@ impl App {
         }
         self.store.sessions.extend(r.sessions);
         self.dirty = true;
-        if src == Source::OsuFtp {
-            self.store.settings.osu_ftp_import = "done".into();
-        }
         let mut msg = tf("import.done", &[("n", &n), ("skipped", &skipped), ("path", &path.display())]);
         if duplicates > 0 {
             msg.push(' ');
@@ -121,64 +93,6 @@ impl App {
                 Ok(()) => self.log(tf("import.log.vault", &[("n", &n)])),
                 Err(err) => self.win.error = Some(tf("pw.error.vault_save_failed", &[("err", &err)])),
             }
-        }
-    }
-
-    /// At start: OSULZER FTP's servers were never taken over → ask once (unless "never").
-    pub fn check_osu_ftp_once(&mut self) {
-        if !self.store.settings.osu_ftp_import.is_empty() || self.screenshot.is_some() {
-            return;
-        }
-        let Some(path) = import::osu_ftp_store_path() else { return };
-        if let Ok(found) = read(Source::OsuFtp, &path) {
-            let r = import::merge(&self.store.sessions, found);
-            if r.sessions.is_empty() {
-                self.store.settings.osu_ftp_import = "done".into();
-                self.dirty = true;
-            } else {
-                self.win.import_prompt = Some((r.sessions.len(), r.skipped));
-            }
-        }
-    }
-
-    /// The one-time question: take over OSULZER FTP's servers?
-    pub fn import_prompt(&mut self, ctx: &egui::Context) {
-        let Some((n, skipped)) = self.win.import_prompt else { return };
-        let mut answer: Option<&str> = None;
-        crate::theme::modal(egui::Id::new("osu_ftp_import")).show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.heading(t("import.prompt.title"));
-            ui.add_space(4.0);
-            ui.label(tf("import.prompt.text", &[("n", &n)]));
-            if skipped > 0 {
-                ui.label(egui::RichText::new(tf("import.prompt.known", &[("n", &skipped)])).small().weak());
-            }
-            ui.label(egui::RichText::new(t("import.prompt.vault")).small().weak());
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if crate::theme::primary(ui, t("import.prompt.yes")).clicked() {
-                    answer = Some("yes");
-                }
-                if ui.button(t("import.prompt.later")).clicked() {
-                    answer = Some("later");
-                }
-                if ui.button(t("import.prompt.never")).clicked() {
-                    answer = Some("never");
-                }
-            });
-        });
-        match answer {
-            Some("yes") => {
-                self.win.import_prompt = None;
-                self.import_from(Source::OsuFtp);
-            }
-            Some("never") => {
-                self.win.import_prompt = None;
-                self.store.settings.osu_ftp_import = "never".into();
-                self.dirty = true;
-            }
-            Some(_) => self.win.import_prompt = None,
-            None => {}
         }
     }
 }

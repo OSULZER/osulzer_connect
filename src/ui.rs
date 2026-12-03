@@ -156,10 +156,6 @@ impl App {
                 self.actions.push(Action::ImportSshConfig);
                 ui.close();
             }
-            if ui.button(t("import.menu.osu_ftp")).clicked() {
-                self.actions.push(Action::ImportOsuFtp);
-                ui.close();
-            }
             if ui.button(t("import.menu.filezilla")).clicked() {
                 self.actions.push(Action::ImportFileZilla);
                 ui.close();
@@ -557,10 +553,6 @@ impl App {
                 }
                 if ui.button(t("ui.import_ssh_config")).clicked() {
                     self.actions.push(Action::ImportSshConfig);
-                    ui.close();
-                }
-                if ui.button(t("import.menu.osu_ftp")).clicked() {
-                    self.actions.push(Action::ImportOsuFtp);
                     ui.close();
                 }
                 if ui.button(t("import.menu.filezilla")).clicked() {
@@ -1460,7 +1452,7 @@ impl App {
         let files = asks || beside;
         let csv = matches!(self.pw_action, Some(crate::pwui::PwAction::ConfirmCsv));
         files || csv || self.win.tab_color.is_some() || self.win.folder_color.is_some() || self.editor.is_some() || self.win.find || self.win.rename_tab.is_some() || self.win.new_folder.is_some() || self.win.delete_sessions.is_some() || self.win.macro_name.is_some() || self.tunnel_edit.is_some()
-            || self.win.error.is_some() || self.win.confirm_exit || self.win.confirm_reset || self.win.import_prompt.is_some() || self.win.confirm_close_editor.is_some() || self.win.confirm_close_files.is_some() || self.vault_dialog.is_some() || self.save_prompt.is_some() || self.cred_edit.is_some() || paste
+            || self.win.error.is_some() || self.win.confirm_exit || self.win.confirm_reset || self.win.confirm_close_editor.is_some() || self.win.confirm_close_files.is_some() || self.vault_dialog.is_some() || self.save_prompt.is_some() || self.cred_edit.is_some() || paste
     }
 
     fn term_context_menu(&mut self, ctx: &egui::Context) {

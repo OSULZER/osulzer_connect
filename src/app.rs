@@ -195,7 +195,6 @@ pub enum Action {
     DeleteSessions(Vec<usize>),
     DuplicateSession(usize),
     ImportSshConfig,
-    ImportOsuFtp,
     ImportFileZilla,
     DesktopShortcut(usize),
     SaveOutput(u64),
@@ -214,8 +213,6 @@ pub enum Action {
 
 #[derive(Default)]
 pub struct Windows {
-    /// The one-time question about OSULZER FTP's servers: (new ones, already known).
-    pub import_prompt: Option<(usize, usize)>,
     pub settings: bool,
     pub tunnels: bool,
     pub shortcuts: bool,
@@ -591,7 +588,6 @@ impl App {
                     let s = Session { kind: Kind::Rdp, name: "srv-app01".into(), host: host.into(), port: 3389, user: "anna".into(), ..Default::default() }; // i18n-ok
                     app.new_tab("srv-app01".into(), TabKind::Rdp(Box::new(tab)), Some(s));
                 }
-                Some("import-prompt") => app.win.import_prompt = Some((355, 0)),
                 Some("update") => app.update_demo(false),
                 Some("update-ready") => app.update_demo(true),
                 Some("passwords") => app.win.passwords = true,
@@ -623,7 +619,6 @@ impl App {
                 app.actions.push(Action::StartTunnel(i));
             }
         }
-        app.check_osu_ftp_once();
         app
     }
 
@@ -1182,8 +1177,7 @@ impl App {
                         self.dirty = true;
                     }
                 }
-                Action::ImportOsuFtp => self.import_from(crate::importui::Source::OsuFtp),
-                Action::ImportFileZilla => self.import_from(crate::importui::Source::FileZilla),
+                Action::ImportFileZilla => self.import_filezilla(),
                 Action::ImportSshConfig => {
                     let p = dirs::home_dir().map(|h| h.join(".ssh").join("config"));
                     match p.and_then(|p| std::fs::read_to_string(p).ok()) {
@@ -1379,7 +1373,7 @@ impl App {
         }
         let mut args = vec!["-o".to_string(), "BatchMode=yes".to_string()];
         args.extend(t.ssh_args());
-        match std::process::Command::new("ssh").args(&args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn() {
+        match crate::console::quiet(std::process::Command::new("ssh").args(&args)).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn() {
             Ok(mut child) => {
                 // read what ssh says as it comes: a full pipe would make ssh wait and the tunnel hang
                 let err = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -1849,7 +1843,6 @@ impl eframe::App for App {
         self.session_editor(&ctx);
         self.vault_step();
         self.flush_pending_vault();
-        self.import_prompt(&ctx);
         self.password_windows(&ctx);
         self.agents_step();
         self.escape_closes_window(&ctx);

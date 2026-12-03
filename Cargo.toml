@@ -1,6 +1,6 @@
 [package]
 name = "osulzer-connect"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A tabbed terminal with saved sessions, file transfer, a password manager and access keys for AI agents"
 license-file = "LICENSE"
@@ -63,6 +63,10 @@ opt-level = 2
 # passphrase or ed25519 keys, so SFTP logins with them failed. Built in; needs a full Perl to build
 # (Strawberry Perl; Git's Perl lacks modules): set OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe.
 ssh2 = { version = "0.9.7", features = ["vendored-openssl", "openssl-on-win32"] }
+
+[target.'cfg(windows)'.build-dependencies]
+# icon and version information of the program file
+winresource = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = "0.30"
