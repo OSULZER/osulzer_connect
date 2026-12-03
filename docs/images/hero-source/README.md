@@ -31,5 +31,6 @@ OSULZER_CONNECT_CONFIG_DIR=<that folder> osulzer-connect --lang en --screenshot 
 | `screenshot-agents.png` | `agent-tab` |
 | `screenshot-connection.png` | `editor` |
 | `screenshot-sessions.png` | (none) |
+| `screenshot-team.png` | `settings-team`, with a share added to the copy of `state.json` (`"team": {"share": {"name": "Office", "id": "0011223344556677", "path": "Z:/Team/Office.octeam", "folders": ["Customers"], "written": "demo"}}`) |
 
 Copy `demo/state.json` anew before each run: the app saves its settings into the folder.

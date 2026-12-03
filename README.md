@@ -101,8 +101,14 @@ password under **Take over team connections**: the team's connections appear in 
 own and are synced at start and every five minutes. They cannot be changed there; your own
 connections stay untouched.
 
+The **team password** is shared and only opens the team file; it is typed once on each computer.
+The passwords taken over then lie in that computer's own vault, protected by its user's own master
+password. Nobody needs anyone else's master password.
+
 Every computer that takes a team over gets the real passwords into its own vault. Share only what
 all of them may use.
+
+<img src="docs/images/screenshot-team.png" width="800" alt="The settings area Team: a team name, the team file on a network drive, the folders to share and the warning that every computer gets the real passwords">
 
 ## Access for agents
 

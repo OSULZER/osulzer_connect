@@ -106,8 +106,15 @@ oder bestimmte Ordner. Connect hält diese Datei aktuell. Auf den anderen Comput
 erscheinen in einem eigenen Ordner und werden beim Start und alle fünf Minuten abgeglichen. Dort
 lassen sie sich nicht ändern; Ihre eigenen Verbindungen bleiben unberührt.
 
+Das **Team-Passwort** wird geteilt und öffnet nur die Team-Datei; es wird auf jedem Computer einmal
+eingegeben. Die übernommenen Passwörter liegen danach im eigenen Tresor dieses Computers, geschützt
+durch das Master-Passwort des jeweiligen Benutzers. Niemand braucht das Master-Passwort eines
+anderen.
+
 Jeder Computer, der ein Team übernimmt, bekommt die echten Passwörter in den eigenen Tresor. Geben
 Sie nur frei, was alle nutzen dürfen.
+
+<img src="docs/images/screenshot-team.png" width="800" alt="Der Einstellungsbereich Team: ein Team-Name, die Team-Datei auf einem Netzlaufwerk, die freizugebenden Ordner und die Warnung, dass jeder Computer die echten Passwörter bekommt">
 
 ## Zugriff für Agenten
 
