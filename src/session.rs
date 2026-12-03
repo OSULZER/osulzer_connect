@@ -232,6 +232,70 @@ pub fn first_available(cands: &[&str]) -> String {
     cands.iter().find(|c| which(c).is_some()).unwrap_or(&cands[0]).to_string()
 }
 
+/// The local terminals offered for a new tab, each as a session to open: on Windows PowerShell,
+/// cmd and every installed WSL system (`wsl`); elsewhere the login shell (`login_shell`, from
+/// $SHELL) and the other shells that are installed. `has` tells whether a program is installed.
+pub fn local_shells(windows: bool, has: &dyn Fn(&str) -> bool, wsl: &[String], login_shell: &str) -> Vec<Session> {
+    let shell = |name: &str, command: &str| Session { kind: Kind::Shell, name: name.to_string(), shell: command.to_string(), ..Default::default() };
+    let mut out = Vec::new();
+    if windows {
+        if has("pwsh") {
+            out.push(shell("PowerShell", "pwsh.exe -NoLogo"));
+            out.push(shell("Windows PowerShell", "powershell.exe -NoLogo"));
+        } else {
+            out.push(shell("PowerShell", "powershell.exe -NoLogo"));
+        }
+        out.push(shell("cmd", "cmd.exe"));
+        for d in wsl {
+            out.push(Session { kind: Kind::Wsl, name: format!("WSL: {d}"), shell: d.clone(), ..Default::default() });
+        }
+    } else {
+        let name_of = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        let login = if login_shell.trim().is_empty() { "/bin/sh" } else { login_shell.trim() };
+        out.push(shell(&name_of(login), &format!("{login} -l")));
+        for other in ["bash", "zsh", "fish"] {
+            if other != name_of(login) && has(other) {
+                out.push(shell(other, &format!("{other} -l")));
+            }
+        }
+    }
+    out
+}
+
+/// The names of the installed WSL systems from what `wsl.exe --list --quiet` prints (UTF-16).
+pub fn wsl_names(output: &[u8]) -> Vec<String> {
+    let units: Vec<u16> = output.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    String::from_utf16_lossy(&units).lines().map(|l| l.trim().trim_matches(char::from(0)).to_string()).filter(|l| !l.is_empty()).collect()
+}
+
+/// The installed WSL systems, asked once in the background: empty until the answer is there,
+/// and on other systems than Windows.
+pub fn wsl_systems() -> Vec<String> {
+    static FOUND: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<String>>>> = std::sync::OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        let found = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        if cfg!(windows) {
+            let into = found.clone();
+            let _ = std::thread::Builder::new().name("wsl-list".into()).spawn(move || {
+                let mut cmd = std::process::Command::new("wsl.exe");
+                cmd.args(["--list", "--quiet"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000); // no console window
+                }
+                if let Ok(out) = cmd.output() {
+                    if out.status.success() {
+                        *into.lock().unwrap() = wsl_names(&out.stdout);
+                    }
+                }
+            });
+        }
+        found
+    });
+    found.lock().unwrap().clone()
+}
+
 pub fn default_shell() -> (String, Vec<String>) {
     if cfg!(windows) {
         if which("pwsh").is_some() {
@@ -647,6 +711,42 @@ mod tests {
         assert_eq!(Kind::Wsl.badge().0, "WSL");
         assert_eq!(Kind::Browser.badge().0, "WEB");
     }
+    #[test]
+    fn windows_offers_its_shells_and_every_wsl_system() {
+        let has = |p: &str| p == "pwsh";
+        let list = local_shells(true, &has, &["Ubuntu".to_string(), "Debian".to_string()], "");
+        let names: Vec<&str> = list.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["PowerShell", "Windows PowerShell", "cmd", "WSL: Ubuntu", "WSL: Debian"]);
+        assert_eq!((list[0].kind, list[0].shell.as_str()), (Kind::Shell, "pwsh.exe -NoLogo"));
+        assert_eq!(list[2].shell, "cmd.exe");
+        assert_eq!((list[3].kind, list[3].shell.as_str()), (Kind::Wsl, "Ubuntu"));
+        // without PowerShell 7 the one that comes with Windows is simply "PowerShell"
+        let list = local_shells(true, &|_| false, &[], "");
+        let names: Vec<&str> = list.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["PowerShell", "cmd"]);
+        assert_eq!(list[0].shell, "powershell.exe -NoLogo");
+    }
+
+    #[test]
+    fn other_systems_offer_the_login_shell_and_the_other_installed_ones() {
+        let has = |p: &str| p == "bash" || p == "fish";
+        let list = local_shells(false, &has, &[], "/usr/bin/zsh");
+        let names: Vec<&str> = list.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["zsh", "bash", "fish"]);
+        assert_eq!(list[0].shell, "/usr/bin/zsh -l");
+        // the login shell is not listed twice
+        let list = local_shells(false, &has, &[], "/bin/bash");
+        assert_eq!(list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["bash", "fish"]);
+    }
+
+    #[test]
+    fn the_list_of_wsl_systems_is_read_from_what_wsl_prints() {
+        // wsl.exe prints UTF-16, with a line end after each name
+        let bytes: Vec<u8> = "Ubuntu\r\ndocker-desktop\r\n\r\n".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(wsl_names(&bytes), ["Ubuntu", "docker-desktop"]);
+        assert!(wsl_names(&[]).is_empty());
+    }
+
     #[test]
     fn key_with_spaces_stays_one_argument() {
         let dir = std::env::temp_dir().join("osulzer-connect key test");

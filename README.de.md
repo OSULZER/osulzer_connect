@@ -28,8 +28,9 @@ Ein kostenloses Werkzeug von [OSULZER](https://www.osulzer.at) für Windows, mac
   Protokoll
 - **KI-Assistent** neben dem Terminal: Er sieht die letzte Ausgabe, schlägt Befehle vor und führt sie
   aus, wenn Sie zustimmen (jede OpenAI-kompatible API, Anthropic oder Claude Code)
-- **Geteilte Ansicht**, ein eingebauter Texteditor mit Syntaxfarben und Suche und kleine
-  Netzwerkwerkzeuge (Netzwerk- und Portscanner, Wake on LAN, SSH-Schlüssel erzeugen)
+- **Geteilte Ansicht** und ein eingebauter Texteditor mit Syntaxfarben und Suche
+- **Neuer Tab mit einem Klick:** Das „+" bietet unter Windows PowerShell, cmd und jedes installierte
+  WSL-System an, auf anderen Systemen die installierten Shells
 - Import von Servern aus FileZilla und aus Ihrer SSH-Konfiguration, Backups von Sessions,
   Einstellungen und Tresor, signierte automatische Updates von GitHub, helles und dunkles Design,
   Deutsch und Englisch

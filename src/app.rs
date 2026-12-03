@@ -4,12 +4,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Child;
 
-use egui::{Color32, RichText, Vec2};
+use egui::{Color32, Vec2};
 
 use crate::session::{self, Kind, Launch, Session};
 use crate::store::{Macro, Store, Tunnel};
 use crate::term::{Palette, TermOptions, Terminal};
-use crate::tools;
 pub use crate::pwui::VaultDialog;
 
 pub enum TabKind {
@@ -143,7 +142,6 @@ pub enum Overview {
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum Side {
     Sessions,
-    Tools,
     Macros,
     Tabs,
     Log,
@@ -153,6 +151,14 @@ pub enum Side {
 
 /// The sidebar section when a tab becomes the active one: the one it had, else the open one,
 /// except SFTP for a tab without a file view (then Sessions).
+/// The local terminals the "+" after the tabs offers. What is installed is looked up once: a
+/// search of the whole PATH per frame is felt on long or network paths.
+pub fn new_tab_choices() -> Vec<Session> {
+    static HAS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    let has = HAS.get_or_init(|| ["pwsh", "bash", "zsh", "fish"].into_iter().filter(|p| crate::session::which(p).is_some()).collect());
+    crate::session::local_shells(cfg!(windows), &|p| has.contains(&p), &crate::session::wsl_systems(), &std::env::var("SHELL").unwrap_or_default())
+}
+
 pub fn side_for_tab(remembered: Option<Side>, current: Side, has_files: bool) -> Side {
     match remembered.unwrap_or(current) {
         Side::Sftp if !has_files => Side::Sessions,
@@ -192,7 +198,6 @@ pub enum Action {
     ImportOsuFtp,
     ImportFileZilla,
     DesktopShortcut(usize),
-    RunInTab(String, String, Vec<String>),
     SaveOutput(u64),
     ClearScrollback(u64),
     PlayMacro(usize),
@@ -213,11 +218,6 @@ pub struct Windows {
     pub import_prompt: Option<(usize, usize)>,
     pub settings: bool,
     pub tunnels: bool,
-    pub port_scan: bool,
-    pub net_scan: bool,
-    pub wol: bool,
-    pub open_ports: bool,
-    pub ascii: bool,
     pub shortcuts: bool,
     pub about: bool,
     pub find: bool,
@@ -295,7 +295,6 @@ pub struct App {
     pub split: Split,
     pub multiexec: bool,
     pub filter: String,
-    pub home_search: String,
     pub editor: Option<Editor>,
     pub log: Vec<String>,
     pub actions: Vec<Action>,
@@ -351,10 +350,6 @@ pub struct App {
     pub find_case: bool,
     pub fullscreen: bool,
     pub compact: bool,
-    pub port_scan: (String, u16, u16, Option<tools::Shared>),
-    pub net_scan: (String, Option<tools::Shared>),
-    pub wol: (String, String, String),
-    pub open_ports: Vec<(String, String, String)>,
     pub dirty: bool,
     /// When the changed store is written: a moment after the first change, so a slider being
     /// dragged or a field being typed in writes the file once, not on every frame.
@@ -414,7 +409,6 @@ impl App {
             split: Split::Single,
             multiexec: false,
             filter: String::new(),
-            home_search: String::new(),
             editor: None,
             log: Vec::new(),
             actions: Vec::new(),
@@ -458,10 +452,6 @@ impl App {
             find_case: false,
             fullscreen: false,
             compact: false,
-            port_scan: ("localhost".into(), 1, 1024, None),
-            net_scan: (tools::local_subnet(), None),
-            wol: (String::new(), "255.255.255.255".into(), String::new()),
-            open_ports: Vec::new(),
             dirty: false,
             save_at: None,
             exit_ok: false,
@@ -511,12 +501,22 @@ impl App {
                 Some("editor-ftp") => app.actions.push(Action::EditSession(None, Some(Kind::Ftp))),
                 Some("settings-ftp") => {
                     app.win.settings = true;
-                    cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_page"), 7u8));
+                    cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_page"), 3u8));
                 }
                 Some("settings") => app.win.settings = true,
+                Some(v @ ("settings-look" | "settings-terminal" | "settings-security" | "settings-ai")) => {
+                    app.win.settings = true;
+                    let area = match v {
+                        "settings-look" => 1u8,
+                        "settings-terminal" => 2,
+                        "settings-security" => 4,
+                        _ => 5,
+                    };
+                    cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_page"), area));
+                }
                 Some(v @ ("agents" | "agent-new" | "agent-edit")) => {
                     app.win.settings = true;
-                    cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_page"), 8u8));
+                    cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_page"), 5u8));
                     app.agents_ui.demo(v == "agent-new");
                     if v == "agent-edit" {
                         // the editor of the first made-up key: its two servers are no sessions here
@@ -596,7 +596,6 @@ impl App {
                 Some("update-ready") => app.update_demo(true),
                 Some("passwords") => app.win.passwords = true,
                 Some("tunnels") => app.win.tunnels = true,
-                Some("tools") => app.side = Side::Tools,
                 Some("ai") => app.ai_open = true,
                 Some("code") => {
                     if let Some(p) = args.get(i + 2) {
@@ -1212,7 +1211,6 @@ impl App {
                         });
                     }
                 }
-                Action::RunInTab(title, p, a) => self.run_in_tab(ctx, title, p, a),
                 Action::SaveOutput(id) => {
                     if let Some(i) = self.index_of(id) {
                         let name = self.tabs[i].label();
@@ -1922,12 +1920,6 @@ pub fn big_button(ui: &mut egui::Ui, icon: &str, caption: &str, captions: bool, 
     resp.on_hover_text(caption)
 }
 
-pub fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(4.0);
-    ui.label(RichText::new(text.to_uppercase()).small().strong().color(crate::theme::pal().weak));
-    ui.add_space(2.0);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1956,11 +1948,11 @@ mod tests {
         assert_eq!(side_for_tab(Some(Side::Sftp), Side::Sessions, true), Side::Sftp);
         assert_eq!(side_for_tab(Some(Side::Macros), Side::Sftp, true), Side::Macros);
         // a new tab takes over what is open
-        assert_eq!(side_for_tab(None, Side::Tools, false), Side::Tools);
+        assert_eq!(side_for_tab(None, Side::Log, false), Side::Log);
         assert_eq!(side_for_tab(None, Side::Sftp, true), Side::Sftp);
         // SFTP makes no sense without a file view
         assert_eq!(side_for_tab(None, Side::Sftp, false), Side::Sessions);
-        assert_eq!(side_for_tab(Some(Side::Sftp), Side::Tools, false), Side::Sessions);
+        assert_eq!(side_for_tab(Some(Side::Sftp), Side::Log, false), Side::Sessions);
     }
 
     fn ftp_globals() -> std::sync::Arc<crate::ftp::session::Globals> {

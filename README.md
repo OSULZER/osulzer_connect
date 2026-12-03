@@ -26,8 +26,9 @@ A free tool by [OSULZER](https://www.osulzer.at) for Windows, macOS and Linux.
   delete, change permissions), and every access is written to the log
 - **AI assistant** next to the terminal: it sees the recent output, proposes commands and runs them
   when you agree (any OpenAI-compatible API, Anthropic, or Claude Code)
-- **Split view**, a built-in text editor with syntax colours and search, and small network tools
-  (network and port scanner, Wake on LAN, SSH key generator)
+- **Split view** and a built-in text editor with syntax colours and search
+- **New tab in one click:** the "+" offers PowerShell, cmd and every installed WSL system on Windows,
+  and the installed shells elsewhere
 - Import of servers from FileZilla and from your SSH configuration, backups of sessions, settings and
   the vault, signed automatic updates from GitHub, light and dark theme, English and German
 
