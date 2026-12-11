@@ -37,6 +37,9 @@ pub struct Globals {
     /// The access keys as they are now (by id), once the app has read them: a queued file of an
     /// agent is sent with today's rights, not with those of the moment it was asked for.
     pub agent_keys: Mutex<Option<std::collections::HashMap<u64, Arc<crate::agent::grant::AgentKey>>>>,
+    /// Favourite folders of the local list, the same in every tab; saved in ftp.json.
+    pub favs: Mutex<crate::ftp::state::LocalFavs>,
+    pub favs_dirty: AtomicBool,
 }
 
 impl Globals {
@@ -72,19 +75,31 @@ impl Globals {
             learned: Mutex::new(state.learned.clone()),
             agent_keys: Mutex::new(None),
             exists_all: Mutex::new([None, None]),
+            favs: Mutex::new(state.favs.clone()),
+            favs_dirty: AtomicBool::new(false),
         })
+    }
+    /// The favourite folders as they are now.
+    pub fn favs(&self) -> crate::ftp::state::LocalFavs {
+        lock(&self.favs).clone()
+    }
+    /// Changes the favourite folders; they are saved with the next save of ftp.json.
+    pub fn edit_favs(&self, f: impl FnOnce(&mut crate::ftp::state::LocalFavs)) {
+        f(&mut lock(&self.favs));
+        self.favs_dirty.store(true, Ordering::SeqCst);
     }
     /// What to save in ftp.json now.
     pub fn to_state(&self) -> crate::ftp::state::FtpState {
         self.collect_learned();
-        crate::ftp::state::FtpState { learned: lock(&self.learned).clone(), trusted: lock(&self.trusted).clone() }
+        crate::ftp::state::FtpState { learned: lock(&self.learned).clone(), trusted: lock(&self.trusted).clone(), favs: self.favs() }
     }
     /// The state to save when a host key / certificate was accepted or the pools learned
     /// something since the last call; None when nothing changed.
     pub fn changed_state(&self) -> Option<crate::ftp::state::FtpState> {
         let trusted = self.trusted_dirty.swap(false, Ordering::SeqCst);
         let learned = self.collect_learned();
-        (trusted || learned).then(|| crate::ftp::state::FtpState { learned: lock(&self.learned).clone(), trusted: lock(&self.trusted).clone() })
+        let favs = self.favs_dirty.swap(false, Ordering::SeqCst);
+        (trusted || learned || favs).then(|| crate::ftp::state::FtpState { learned: lock(&self.learned).clone(), trusted: lock(&self.trusted).clone(), favs: self.favs() })
     }
     pub fn set_settings(&self, settings: Settings) {
         *self.settings.write().unwrap_or_else(|e| e.into_inner()) = settings;
@@ -424,6 +439,8 @@ pub struct Shared {
     pub to_open: Vec<(PathBuf, String)>,
     /// Downloaded files to show in the built-in editor (local copy, remote path).
     pub to_edit: Vec<(PathBuf, String)>,
+    /// Files sent or fetched so far, without those fetched only to be opened (for the sound at the end).
+    pub finished_ok: u64,
     /// Bumped each time the remote listing changes.
     pub remote_version: u64,
     /// A longer job of the browsing connection (deleting folders, reading folders for a
@@ -1981,6 +1998,9 @@ fn finish_item(shared: &Arc<Mutex<Shared>>, globals: &Globals, id: u64, state: I
         match state {
             ItemState::Done | ItemState::Skipped => {
                 if it.state == ItemState::Done {
+                    if !it.open_after && !it.edit_after {
+                        s.finished_ok += 1;
+                    }
                     it.transferred = it.transferred.max(it.size);
                     let msg = match it.dir {
                         Direction::Download => tf("ftp.sess.downloaded", &[("path", &it.remote)]),
@@ -2626,6 +2646,8 @@ mod live_tests {
             learned: Mutex::new(Default::default()),
             agent_keys: Mutex::new(None),
             exists_all: Mutex::new([None, None]),
+            favs: Mutex::new(Default::default()),
+            favs_dirty: AtomicBool::new(false),
         })
     }
 
@@ -3041,6 +3063,41 @@ mod live_tests {
         assert!(wait(|| lock(&t.shared).jobs.is_empty() && !lock(&t.shared).deleting, 60, &[&t]), "all jobs done");
         assert!(lock(&t.shared).deleted.contains(&base), "the deletion finished");
         t.close();
+    }
+
+    /// A folder with folders in folders: every file at every depth reaches the server.
+    #[test]
+    fn live_upload_of_nested_folders_sends_every_file() {
+        let Some(site) = site() else { return };
+        let g = globals();
+        let t = Tab::open(1, site, g.clone());
+        assert!(wait(|| lock(&t.shared).state() == ConnState::Connected && lock(&t.shared).remote_entries.is_some(), 20, &[&t]));
+        let name = format!("nest-{}", std::process::id());
+        let src = std::env::temp_dir().join(&name);
+        let _ = std::fs::remove_dir_all(&src);
+        let files = ["top.txt", "a/a1.txt", "a/b/b1.txt", "a/b/b2.txt", "a/b/c/c1.txt", "x/y/z/deep.txt", "x/y/z2/other.txt"];
+        for f in files {
+            let p = src.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, f.as_bytes()).unwrap();
+        }
+        let items = upload_items(&t, &[src.clone()], "/up");
+        assert_eq!(items.len(), files.len(), "{:?}", items.iter().map(|i| i.remote.clone()).collect::<Vec<_>>());
+        t.add(items);
+        assert!(wait(|| { let s = lock(&t.shared); s.queue.is_empty() && s.done.len() + s.failed.len() >= files.len() }, 60, &[&t]), "upload finishes");
+        let failed: Vec<_> = lock(&t.shared).failed.iter().map(|i| (i.remote.clone(), i.state.clone())).collect();
+        assert!(failed.is_empty(), "failed: {failed:?}");
+        for f in files {
+            let path = format!("/up/{name}/{f}");
+            let (dir, file) = (remote::parent(&path), remote::file_name(&path));
+            t.send(Cmd::List(dir.clone()));
+            let there = wait(|| { let s = lock(&t.shared); s.remote_dir == dir && s.remote_entries.as_ref().is_some_and(|e| e.iter().any(|x| x.name == file)) }, 10, &[&t]);
+            assert!(there, "{path} is missing on the server");
+        }
+        t.delete(vec![(format!("/up/{name}"), true)]);
+        let _ = wait(|| lock(&t.shared).deleted.iter().any(|d| d.ends_with(&name)), 30, &[&t]);
+        t.close();
+        let _ = std::fs::remove_dir_all(&src);
     }
 
     /// The default: a deletion and an upload to the same server run at the same time.

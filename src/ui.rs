@@ -8,6 +8,17 @@ use crate::session::{Chip, Kind, ListFilter, Session};
 use crate::store::{Tunnel, TunnelKind};
 use crate::theme;
 
+/// The lines under the name on the start page.
+const HOME_QUIPS: [&str; 13] = ["ui.home.quip.01", "ui.home.quip.02", "ui.home.quip.03", "ui.home.quip.04", "ui.home.quip.05", "ui.home.quip.06", "ui.home.quip.07", "ui.home.quip.08", "ui.home.quip.09", "ui.home.quip.10", "ui.home.quip.11", "ui.home.quip.12", "ui.home.quip.13"];
+
+/// Another line than the one showing: `chance` picks among the others.
+fn next_quip(current: usize, chance: usize, len: usize) -> usize {
+    if len < 2 {
+        return 0;
+    }
+    (current + 1 + chance % (len - 1)) % len
+}
+
 impl App {
     pub fn top_bars(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -1581,6 +1592,21 @@ impl App {
         let p = theme::pal();
         ui.painter().text(c + Vec2::new(0.0, 84.0), egui::Align2::CENTER_CENTER, t("app.name"), egui::FontId::proportional(28.0), p.text);
         ui.painter().text(c + Vec2::new(0.0, 114.0), egui::Align2::CENTER_CENTER, t("ui.home.tagline"), egui::FontId::proportional(14.0), p.weak);
+        // one line per start, drawn by chance; a click brings another (none in screenshots)
+        if self.store.settings.home_quips && self.screenshot.is_none() {
+            let id = egui::Id::new("home_quip");
+            let chance = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() as usize).unwrap_or(0);
+            let i = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or_else(|| {
+                let i = chance() % HOME_QUIPS.len();
+                ui.data_mut(|d| d.insert_temp(id, i));
+                i
+            });
+            let r = ui.painter().text(c + Vec2::new(0.0, 152.0), egui::Align2::CENTER_CENTER, t(HOME_QUIPS[i]), egui::FontId::proportional(13.0), p.weak.gamma_multiply(0.85));
+            let click = ui.interact(r.expand(6.0), id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if click.clicked() {
+                ui.data_mut(|d| d.insert_temp(id, next_quip(i, chance(), HOME_QUIPS.len())));
+            }
+        }
     }
 
     pub fn detached_windows(&mut self, ctx: &egui::Context) {
@@ -2136,6 +2162,7 @@ impl App {
                                             }
                                         });
                                         r.toggle(t("ui.settings.home_animation"), t("set.hint.stars"), &mut st.home_animation);
+                                        r.toggle(t("ui.settings.home_quips"), t("set.hint.quips"), &mut st.home_quips);
                                     }) as usize;
                                     found += group(ui, q, t("set.g.window"), |r| {
                                         r.toggle(t("ui.settings.captions"), "", &mut st.button_captions);

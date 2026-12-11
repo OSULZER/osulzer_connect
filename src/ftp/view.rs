@@ -183,6 +183,8 @@ pub enum FileEvent {
     ExistsAllTabs { dir: Direction, action: crate::ftp::model::ExistsAction },
     /// A message for the app's message window.
     Error(String),
+    /// The queue ran empty and files were transferred: time for the sound.
+    TransfersDone,
 }
 
 /// Interaction collected while drawing and applied afterwards.
@@ -221,6 +223,24 @@ pub enum Act {
     Unmark(Side),
     Reconnect,
     Disconnect,
+    /// A change to the favourite folders of the local list.
+    Fav(FavAct),
+}
+
+pub enum FavAct {
+    Add(Vec<PathBuf>),
+    Remove(PathBuf),
+    /// The folder file tabs start in (None: the home folder again).
+    Start(Option<PathBuf>),
+    /// Show (true) or fold away the folder rail.
+    Rail(bool),
+    /// Show (true) or leave out the usual places / the drives.
+    Places(bool),
+    Drives(bool),
+    /// Leave out one place or drive.
+    Hide(PathBuf),
+    /// Show every place and drive left out one by one again.
+    ShowHidden,
 }
 
 /// Our own right-click menu.
@@ -255,6 +275,11 @@ pub struct FileTab {
     drag: Option<(Side, Vec<Entry>)>,
     drop_dir: Option<(Side, String)>,
     pane_rects: [egui::Rect; 2],
+    /// The queue held something when last looked at, and `finished_ok` as it was when it last ran empty.
+    was_pending: bool,
+    seen_ok: u64,
+    /// Where the folder rail of the local list is, while it shows.
+    rail_rect: Option<egui::Rect>,
     /// The local list's share of the width (0.5 = halves); kept when the window changes size.
     split: f32,
     focus: Side,
@@ -359,7 +384,8 @@ impl FileTab {
 
     fn with_tab(id: u64, site: Site, globals: Arc<Globals>, tab: Arc<Tab>, local_dir: PathBuf) -> FileTab {
         let hidden = globals.settings().show_hidden_local;
-        let dir = if local_dir.as_os_str().is_empty() || !local_dir.is_dir() { local::home() } else { local_dir };
+        // the session's own start folder, else the one marked in the favourites, else the home folder
+        let dir = if local_dir.as_os_str().is_empty() || !local_dir.is_dir() { globals.favs().start_dir().unwrap_or_else(local::home) } else { local_dir };
         FileTab {
             id,
             site,
@@ -378,6 +404,9 @@ impl FileTab {
             drag: None,
             drop_dir: None,
             pane_rects: [egui::Rect::NOTHING; 2],
+            rail_rect: None,
+            was_pending: false,
+            seen_ok: 0,
             split: 0.5,
             focus: Side::Remote,
             ctx_menu: None,
@@ -573,6 +602,14 @@ impl FileTab {
         }
         self.tab.schedule();
         let hidden = self.hidden();
+        // the queue ran empty: a sound if files went through (not when everything was cancelled)
+        let (pending, ok) = {
+            let s = lock(&self.tab.shared);
+            (s.queue.len(), s.finished_ok)
+        };
+        if transfers_done(&mut self.was_pending, &mut self.seen_ok, pending, ok) {
+            self.events.push(FileEvent::TransfersDone);
+        }
         {
             let mut s = lock(&self.tab.shared);
             // an agent tab never asks the person for the key's password
@@ -1028,18 +1065,41 @@ impl FileTab {
         let drag_from = self.drag.as_ref().map(|(s, _)| *s);
         let focused = self.focus == Side::Local;
         let mut drop: Option<String> = None;
+        let favs = self.globals.favs();
+        // in a narrow list the rail would leave no room for the names
+        let rail_on = !favs.rail_hidden && ui.available_width() >= RAIL_MIN_PANE;
         let l = &mut self.local;
-        path_row(ui, &format!("💻 {}", t("ftp.ui.pane.local")), &mut l.view, Side::Local, acts, None);
+        path_row(ui, &format!("💻 {}", t("ftp.ui.pane.local")), &mut l.view, Side::Local, acts, None, Some((&favs, &l.dir, rail_on)));
         if let Some(e) = &l.error {
             ui.colored_label(theme::pal().danger, e);
         }
         let parent_row = !l.dir.as_os_str().is_empty();
         let avail = (ui.available_height() - 22.0).max(40.0);
-        let table = ui.allocate_ui(Vec2::new(ui.available_width(), avail), |ui| {
-            let lt = ListTarget { drag_from, focused, drop_dir: &mut drop, compact: false };
-            file_table(ui, ("ftp_local_table", self.id), &l.entries, &mut l.view, Side::Local, parent_row, true, acts, lt);
+        let dropping = drag_from == Some(Side::Local) && self.drag.as_ref().is_some_and(|(_, items)| items.iter().any(|e| e.is_dir));
+        let mut rail_rect = None;
+        let table = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), avail), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+            if rail_on {
+                let rail = ui.allocate_ui_with_layout(Vec2::new(RAIL_W, avail), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_size(Vec2::new(RAIL_W, avail));
+                    local_rail(ui, self.id, &favs, &l.dir, acts);
+                });
+                let r = rail.response.rect;
+                if dropping && ui.ctx().pointer_latest_pos().is_some_and(|p| r.contains(p)) {
+                    ui.painter().rect_filled(r, 6.0, theme::pal().accent.gamma_multiply(0.12));
+                    ui.painter().rect_stroke(r, 6.0, egui::Stroke::new(2.0, theme::pal().accent), egui::StrokeKind::Inside);
+                }
+                rail_rect = Some(r);
+                ui.separator();
+            }
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), avail), egui::Layout::top_down(egui::Align::Min), |ui| {
+                let lt = ListTarget { drag_from, focused, drop_dir: &mut drop, compact: false };
+                file_table(ui, ("ftp_local_table", self.id), &l.entries, &mut l.view, Side::Local, parent_row, true, acts, lt);
+            })
+            .response
+            .rect
         });
-        free_space_menu(ui, table.response.rect, Side::Local, acts);
+        self.rail_rect = rail_rect;
+        free_space_menu(ui, table.inner, Side::Local, acts);
         status_line(ui, &l.entries, &l.view.selected);
         if let Some(d) = drop {
             self.drop_dir = Some((Side::Local, d));
@@ -1053,7 +1113,7 @@ impl FileTab {
         let mut drop: Option<String> = None;
         let state = lock(&self.tab.shared).state();
         let hist = self.history.clone();
-        path_row(ui, &format!("🌐 {}", t("ftp.view.server")), &mut self.remote_view, Side::Remote, acts, Some(&hist));
+        path_row(ui, &format!("🌐 {}", t("ftp.view.server")), &mut self.remote_view, Side::Remote, acts, Some(&hist), None);
         let p = theme::pal();
         self.state_lines(ui, &state, acts);
         let avail = (ui.available_height() - 22.0).max(40.0);
@@ -1159,6 +1219,25 @@ impl FileTab {
             self.drag = None;
             return;
         }
+        // folders of the local list dragged onto the folder rail become favourites
+        let dirs: Vec<PathBuf> = if from == Side::Local { items.iter().filter(|e| e.is_dir).map(|e| local::child(&self.local.dir, &e.name)).collect() } else { vec![] };
+        if !dirs.is_empty() && self.rail_rect.zip(pos).is_some_and(|(r, p)| r.contains(p)) {
+            if released {
+                self.drag = None;
+                acts.push(Act::Fav(FavAct::Add(dirs)));
+                return;
+            }
+            ctx.set_cursor_icon(egui::CursorIcon::Copy);
+            if let Some(p) = pos {
+                egui::Area::new(egui::Id::new("ftp_drag_label")).order(egui::Order::Tooltip).fixed_pos(p + Vec2::new(16.0, 14.0)).interactable(false).constrain(true).show(ctx, |ui| {
+                    egui::Frame::new().fill(theme::pal().accent).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(format!("★  {}", t("ftp.fav.drop"))).strong().color(Color32::WHITE)).extend());
+                    });
+                });
+            }
+            ctx.request_repaint();
+            return;
+        }
         let target_side = if from == Side::Local { Side::Remote } else { Side::Local };
         let target_rect = self.pane_rects[if target_side == Side::Local { 0 } else { 1 }];
         let over = pos.is_some_and(|p| target_rect.contains(p));
@@ -1233,6 +1312,24 @@ impl FileTab {
                     }
                 }
                 Act::Goto(Side::Local, p) => self.local.cd(PathBuf::from(p.trim()), hidden),
+                Act::Fav(f) => self.globals.edit_favs(|favs| match f {
+                    FavAct::Add(dirs) => {
+                        for d in dirs {
+                            favs.add(&local::normalize(&d));
+                        }
+                    }
+                    FavAct::Remove(d) => favs.remove(&d),
+                    FavAct::Start(d) => favs.start = d,
+                    FavAct::Rail(show) => favs.rail_hidden = !show,
+                    FavAct::Places(show) => favs.hide_places = !show,
+                    FavAct::Drives(show) => favs.hide_drives = !show,
+                    FavAct::Hide(d) => {
+                        if favs.shows(&d) {
+                            favs.hidden.push(d);
+                        }
+                    }
+                    FavAct::ShowHidden => favs.hidden.clear(),
+                }),
                 Act::Goto(Side::Remote, p) => {
                     let p = p.trim();
                     let p = if p.starts_with('/') { p.to_string() } else { remote::join(&self.remote_dir, p) };
@@ -1575,24 +1672,196 @@ fn pane_card(ui: &mut egui::Ui, focused: bool, add: impl FnOnce(&mut egui::Ui)) 
     ui.expand_to_include_rect(rect);
 }
 
-fn path_row(ui: &mut egui::Ui, title: &str, view: &mut ListView, side: Side, acts: &mut Vec<Act>, history: Option<&[String]>) {
+/// Whether the queue just ran empty after files went through. `was_pending`, `seen_ok`: kept between calls.
+fn transfers_done(was_pending: &mut bool, seen_ok: &mut u64, pending: usize, ok: u64) -> bool {
+    if pending > 0 {
+        *was_pending = true;
+        return false;
+    }
+    let done = std::mem::take(was_pending) && ok > *seen_ok;
+    *seen_ok = ok;
+    done
+}
+
+/// The folder rail's width, and the narrowest local list it still shows in.
+const RAIL_W: f32 = 168.0;
+const RAIL_MIN_PANE: f32 = 430.0;
+
+/// One entry of the folder rail: a symbol and a name, the open folder on the selection colour.
+fn rail_row(ui: &mut egui::Ui, icon: &str, icon_color: Color32, name: &str, active: bool, dim: bool) -> egui::Response {
+    let p = theme::pal();
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+    if active {
+        ui.painter().rect_filled(rect, 5.0, p.accent_soft);
+        ui.painter().rect_stroke(rect, 5.0, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+    } else if r.hovered() {
+        ui.painter().rect_filled(rect, 5.0, theme::tint(p.card, p.text, 0.09));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    // a long name ends at the row's edge
+    let painter = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(6.0, 0.0)).intersect(ui.clip_rect()));
+    painter.text(rect.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, icon, egui::FontId::proportional(13.0), icon_color);
+    painter.text(rect.left_center() + Vec2::new(30.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), if dim { p.weak } else { p.text });
+    r
+}
+
+fn rail_heading(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.label(RichText::new(text.to_uppercase()).size(11.0).color(theme::pal().weak));
+    });
+}
+
+/// The name a favourite shows under: its last part, a drive as it is.
+fn fav_name(dir: &std::path::Path) -> String {
+    dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string())
+}
+
+/// The folder rail left of the local list: favourites, the usual places and the drives.
+fn local_rail(ui: &mut egui::Ui, id: u64, favs: &crate::ftp::state::LocalFavs, cur: &std::path::Path, acts: &mut Vec<Act>) {
+    let p = theme::pal();
+    let star = Color32::from_rgb(232, 179, 57);
+    egui::ScrollArea::vertical().id_salt(("ftp_rail", id)).auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(t("ftp.fav.title").to_uppercase()).size(11.0).color(p.weak));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // what the rail shows
+                ui.menu_button(RichText::new("⚙").color(p.weak), |ui| {
+                    theme::menu_items(ui);
+                    let (mut places, mut drives) = (!favs.hide_places, !favs.hide_drives);
+                    if ui.checkbox(&mut places, t("ftp.fav.show_places")).changed() {
+                        acts.push(Act::Fav(FavAct::Places(places)));
+                    }
+                    if ui.checkbox(&mut drives, t("ftp.fav.show_drives")).changed() {
+                        acts.push(Act::Fav(FavAct::Drives(drives)));
+                    }
+                    if !favs.hidden.is_empty() {
+                        ui.separator();
+                        if ui.button(tf("ftp.fav.show_hidden", &[("n", &favs.hidden.len())])).clicked() {
+                            acts.push(Act::Fav(FavAct::ShowHidden));
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(t("ftp.fav.customize"));
+            });
+        });
+        if favs.dirs.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(t("ftp.fav.empty")).small().color(p.weak));
+            });
+        }
+        for d in &favs.dirs {
+            let start = favs.start.as_deref() == Some(d.as_path());
+            let there = d.is_dir();
+            let r = rail_row(ui, if start { "🏠" } else { "★" }, if start { p.text } else { star }, &fav_name(d), d == cur, !there);
+            let tip = match (there, start) {
+                (false, _) => tf("ftp.fav.missing", &[("path", &d.display())]),
+                (true, true) => tf("ftp.fav.start_tip", &[("path", &d.display())]),
+                (true, false) => d.display().to_string(),
+            };
+            let r = r.on_hover_text(tip);
+            if r.clicked() && there {
+                acts.push(Act::Goto(Side::Local, d.display().to_string()));
+            }
+            r.context_menu(|ui| {
+                theme::menu_items(ui);
+                if start {
+                    if ui.button(t("ftp.fav.unset_start")).clicked() {
+                        acts.push(Act::Fav(FavAct::Start(None)));
+                        ui.close();
+                    }
+                } else if ui.add_enabled(there, egui::Button::new(t("ftp.fav.set_start"))).clicked() {
+                    acts.push(Act::Fav(FavAct::Start(Some(d.clone()))));
+                    ui.close();
+                }
+                if ui.button(t("ftp.fav.remove")).clicked() {
+                    acts.push(Act::Fav(FavAct::Remove(d.clone())));
+                    ui.close();
+                }
+            });
+        }
+        // a place or a drive: a click opens it, a right-click leaves it (or its whole group) out
+        let mut entry = |ui: &mut egui::Ui, icon: &str, name: &str, dir: &PathBuf, group: FavAct, group_text: &str| {
+            let r = rail_row(ui, icon, p.weak, name, dir == cur, false).on_hover_text(dir.display().to_string());
+            if r.clicked() {
+                acts.push(Act::Goto(Side::Local, dir.display().to_string()));
+            }
+            r.context_menu(|ui| {
+                theme::menu_items(ui);
+                if ui.button(t("ftp.fav.hide_entry")).clicked() {
+                    acts.push(Act::Fav(FavAct::Hide(dir.clone())));
+                    ui.close();
+                }
+                if ui.button(group_text).clicked() {
+                    acts.push(Act::Fav(group));
+                    ui.close();
+                }
+            });
+        };
+        let places: Vec<_> = if favs.hide_places { vec![] } else { local::places().into_iter().filter(|(_, d)| favs.shows(d)).collect() };
+        if !places.is_empty() {
+            rail_heading(ui, t("ftp.fav.places"));
+            for (name, dir) in &places {
+                entry(ui, "📁", name, dir, FavAct::Places(false), t("ftp.fav.hide_places"));
+            }
+        }
+        let drives: Vec<_> = if favs.hide_drives { vec![] } else { local::drive_roots().into_iter().filter(|d| favs.shows(d)).collect() };
+        if !drives.is_empty() {
+            rail_heading(ui, t("ftp.fav.drives"));
+            for d in &drives {
+                entry(ui, "🖴", &d.display().to_string(), d, FavAct::Drives(false), t("ftp.fav.hide_drives"));
+            }
+        }
+    });
+}
+
+/// `favs`: the local list's favourites, its open folder, and whether the folder rail shows.
+fn path_row(ui: &mut egui::Ui, title: &str, view: &mut ListView, side: Side, acts: &mut Vec<Act>, history: Option<&[String]>, favs: Option<(&crate::ftp::state::LocalFavs, &std::path::Path, bool)>) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).strong());
+        if let Some((f, _, _)) = favs {
+            let shown = !f.rail_hidden;
+            if ui.add(egui::Button::selectable(shown, "☰").small()).on_hover_text(t(if shown { "ftp.fav.rail_hide" } else { "ftp.fav.rail_show" })).clicked() {
+                acts.push(Act::Fav(FavAct::Rail(!shown)));
+            }
+        }
         if ui.small_button("⬆").on_hover_text(t("ftp.ui.pane.parent")).clicked() {
             acts.push(Act::Up(side));
         }
-        if side == Side::Local {
-            // Desktop, Documents, … and the drives
+        // without the rail its folders are a menu
+        if let Some((f, _, false)) = favs {
             ui.menu_button("📌", |ui| {
                 ui.set_min_width(200.0);
-                for (name, dir) in local::places() {
+                for d in &f.dirs {
+                    let start = f.start.as_deref() == Some(d.as_path());
+                    if ui.button(format!("{}  {}", if start { "🏠" } else { "★" }, fav_name(d))).on_hover_text(d.display().to_string()).clicked() {
+                        acts.push(Act::Goto(side, d.display().to_string()));
+                        ui.close();
+                    }
+                }
+                // the places and drives the rail would show
+                let places: Vec<_> = if f.hide_places { vec![] } else { local::places().into_iter().filter(|(_, d)| f.shows(d)).collect() };
+                let drives: Vec<_> = if f.hide_drives { vec![] } else { local::drive_roots().into_iter().filter(|d| f.shows(d)).collect() };
+                if !f.dirs.is_empty() && !places.is_empty() {
+                    ui.separator();
+                }
+                for (name, dir) in places {
                     if ui.button(name).on_hover_text(dir.display().to_string()).clicked() {
                         acts.push(Act::Goto(side, dir.display().to_string()));
                         ui.close();
                     }
                 }
-                ui.separator();
-                for d in local::drive_roots() {
+                if !drives.is_empty() {
+                    ui.separator();
+                }
+                for d in drives {
                     if ui.button(format!("🖴  {}", d.display())).clicked() {
                         acts.push(Act::Goto(side, d.display().to_string()));
                         ui.close();
@@ -1614,9 +1883,19 @@ fn path_row(ui: &mut egui::Ui, title: &str, view: &mut ListView, side: Side, act
             .response
             .on_hover_text(t("ftp.view.recent_dirs"));
         }
-        let r = ui.add(egui::TextEdit::singleline(&mut view.path_edit).desired_width((ui.available_width() - 150.0).max(80.0)));
+        let star_w = if favs.is_some() { 30.0 } else { 0.0 };
+        let r = ui.add(egui::TextEdit::singleline(&mut view.path_edit).desired_width((ui.available_width() - 150.0 - star_w).max(80.0)));
         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             acts.push(Act::Goto(side, view.path_edit.clone()));
+        }
+        // the star marks the open folder as a favourite (not the list of drives)
+        if let Some((f, cur, _)) = favs {
+            let marked = f.contains(cur);
+            let glyph = RichText::new(if marked { "★" } else { "☆" }).color(if marked { Color32::from_rgb(232, 179, 57) } else { theme::pal().weak });
+            let b = ui.add_enabled(!cur.as_os_str().is_empty(), egui::Button::new(glyph).small()).on_hover_text(t(if marked { "ftp.fav.remove_tip" } else { "ftp.fav.add_tip" }));
+            if b.clicked() {
+                acts.push(Act::Fav(if marked { FavAct::Remove(cur.to_path_buf()) } else { FavAct::Add(vec![cur.to_path_buf()]) }));
+            }
         }
         ui.add(egui::TextEdit::singleline(&mut view.filter).hint_text(t("ftp.view.filter")).desired_width(140.0));
     });
@@ -2161,6 +2440,21 @@ mod tests {
         l.step(true, false);
         assert_eq!(l.dir, inner);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_sound_comes_once_when_the_queue_runs_empty_after_a_transfer() {
+        let (mut was, mut seen) = (false, 0);
+        // nothing queued yet
+        assert!(!transfers_done(&mut was, &mut seen, 0, 0));
+        // three files waiting, then one left, then none: once
+        assert!(!transfers_done(&mut was, &mut seen, 3, 0));
+        assert!(!transfers_done(&mut was, &mut seen, 1, 2));
+        assert!(transfers_done(&mut was, &mut seen, 0, 3));
+        assert!(!transfers_done(&mut was, &mut seen, 0, 3));
+        // everything cancelled: no file went through, no sound
+        assert!(!transfers_done(&mut was, &mut seen, 2, 3));
+        assert!(!transfers_done(&mut was, &mut seen, 0, 3));
     }
 
     #[test]

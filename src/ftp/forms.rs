@@ -86,6 +86,60 @@ fn exists_combo(ui: &mut egui::Ui, id: &str, value: &mut String) {
     });
 }
 
+fn sound_label(v: &str) -> &'static str {
+    match v {
+        "off" | "" => t("ftp.set.sound_off"),
+        "bell" => t("ftp.set.sound_bell"),
+        "triad" => t("ftp.set.sound_triad"),
+        "file" => t("ftp.set.sound_own"),
+        _ => t("ftp.set.sound_chime"),
+    }
+}
+
+/// The sound at the end of the transfers: off, one of the tones, or a file; with a button to hear it.
+fn sound_setting(ui: &mut egui::Ui, st: &mut crate::store::Settings) {
+    ui.horizontal(|ui| {
+        ui.label(t("ftp.set.sound"));
+        egui::ComboBox::from_id_salt("ftp_done_sound").width(200.0).selected_text(sound_label(&st.ftp_done_sound)).show_ui(ui, |ui| {
+            for v in ["off"].into_iter().chain(crate::sound::TONES).chain(["file"]) {
+                ui.selectable_value(&mut st.ftp_done_sound, v.to_string(), sound_label(v));
+            }
+        });
+        let choice = crate::sound::choice(&st.ftp_done_sound, &st.ftp_done_sound_file);
+        if choice != crate::sound::Choice::Off && ui.button(format!("▶ {}", t("ftp.set.sound_test"))).clicked() {
+            crate::sound::play(choice);
+        }
+    });
+    if st.ftp_done_sound != "file" {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut st.ftp_done_sound_file).hint_text(t("ftp.set.sound_file_hint")).desired_width(330.0));
+        if ui.button(t("ftp.set.sound_pick")).clicked() {
+            if let Some(p) = rfd::FileDialog::new().add_filter(t("ftp.set.sound_filter"), &crate::sound::FILE_TYPES).pick_file() {
+                st.ftp_done_sound_file = p.display().to_string();
+            }
+        }
+    });
+    // whether the file plays is found out once per path, not every frame
+    let file = st.ftp_done_sound_file.trim();
+    if !file.is_empty() {
+        let id = egui::Id::new("ftp_done_sound_check");
+        let known: Option<(String, bool)> = ui.data(|d| d.get_temp(id));
+        let ok = match known {
+            Some((f, ok)) if f == file => ok,
+            _ => {
+                let ok = crate::sound::check_file(std::path::Path::new(file)).is_ok();
+                ui.data_mut(|d| d.insert_temp(id, (file.to_string(), ok)));
+                ok
+            }
+        };
+        if !ok {
+            ui.colored_label(crate::theme::pal().danger, t("ftp.set.sound_bad"));
+        }
+    }
+}
+
 /// The "File transfer" page of the settings window.
 pub fn settings_page(ui: &mut egui::Ui, st: &mut crate::store::Settings) {
     crate::theme::section(ui, t("ftp.set.transfers"));
@@ -111,6 +165,8 @@ pub fn settings_page(ui: &mut egui::Ui, st: &mut crate::store::Settings) {
     });
     ui.checkbox(&mut st.ftp_show_hidden, t("ftp.set.show_hidden"));
     ui.checkbox(&mut st.ftp_clear_successful, t("ftp.set.clear_successful"));
+    ui.add_space(4.0);
+    sound_setting(ui, st);
     ui.add_space(6.0);
     egui::CollapsingHeader::new(t("ftp.set.advanced")).id_salt("ftp_set_adv").show(ui, |ui| {
         egui::Grid::new("ftp_settings_adv").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {

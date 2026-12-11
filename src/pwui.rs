@@ -466,36 +466,45 @@ impl App {
             cancel = true;
         }
         crate::theme::modal(egui::Id::new("vault_dialog")).show(ctx, |ui| {
+            use crate::theme::Btn;
+            let p = crate::theme::pal();
             ui.set_width(420.0);
-            ui.heading(title);
-            ui.add_space(4.0);
-            let mut enter = false;
-            match d.mode {
+            // a password field as in the other question windows: full width, a little taller
+            fn field<'a>(text: &'a mut String, hint: &str) -> egui::TextEdit<'a> {
+                egui::TextEdit::singleline(text).password(true).hint_text(hint.to_string()).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8))
+            }
+            let enter;
+            let cta = match d.mode {
                 VaultMode::Unlock => {
-                    ui.label(t("pw.dialog.unlock_text"));
+                    crate::theme::ask_header(ui, "🔑", p.accent, title, t("pw.dialog.unlock_text"));
                     if let Some(s) = &d.open_after {
-                        ui.small(tf("pw.dialog.needed_for", &[("name", &s.display_name())]));
+                        crate::theme::ask_box(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(tf("pw.dialog.needed_for", &[("name", &s.display_name())])).color(p.weak)).wrap());
+                        });
+                        ui.add_space(10.0);
                     }
-                    let r = ui.add(egui::TextEdit::singleline(&mut d.pw1).password(true).hint_text(t("pw.master_password_hint")).desired_width(f32::INFINITY));
+                    let r = ui.add(field(&mut d.pw1, t("pw.master_password_hint")));
                     r.request_focus();
                     enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    t("pw.lock.unlock")
                 }
                 VaultMode::Create | VaultMode::Change => {
-                    ui.label(t("pw.dialog.create_text"));
-                    ui.label(RichText::new(t("pw.dialog.important")).color(Color32::from_rgb(200, 80, 30)));
-                    ui.add_space(4.0);
-                    egui::Grid::new("mp").num_columns(2).show(ui, |ui| {
-                        ui.label(t("pw.dialog.pw1"));
-                        ui.add(egui::TextEdit::singleline(&mut d.pw1).password(true));
-                        ui.end_row();
-                        ui.label(t("pw.dialog.pw2"));
-                        let r = ui.add(egui::TextEdit::singleline(&mut d.pw2).password(true));
-                        enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        ui.end_row();
+                    crate::theme::ask_header(ui, "🔑", p.accent, title, "");
+                    ui.add(egui::Label::new(RichText::new(t("pw.dialog.create_text")).color(p.weak)).wrap());
+                    ui.add_space(10.0);
+                    crate::theme::ask_box(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(t("pw.dialog.important")).color(p.warn)).wrap());
                     });
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(t("pw.dialog.pw1")).small().color(p.weak));
+                    let r1 = ui.add(field(&mut d.pw1, ""));
+                    if ui.memory(|m| m.focused().is_none()) && d.pw1.is_empty() && d.pw2.is_empty() {
+                        r1.request_focus();
+                    }
+                    ui.add_space(6.0);
                     let st = vault::strength(&d.pw1);
                     ui.horizontal(|ui| {
-                        ui.label(t("pw.strength.label"));
+                        ui.label(RichText::new(t("pw.strength.label")).small().color(p.weak));
                         let (txt, col) = match st {
                             0 => ("", Color32::GRAY),
                             1 => (t("pw.strength.weak"), Color32::from_rgb(210, 50, 40)),
@@ -503,23 +512,25 @@ impl App {
                             3 => (t("pw.strength.good"), Color32::from_rgb(120, 180, 40)),
                             _ => (t("pw.strength.strong"), Color32::from_rgb(40, 170, 80)),
                         };
-                        ui.add(egui::ProgressBar::new(st as f32 / 4.0).desired_width(140.0).fill(col));
-                        ui.label(RichText::new(txt).color(col));
+                        ui.add(egui::ProgressBar::new(st as f32 / 4.0).desired_width(140.0).desired_height(6.0).fill(col));
+                        ui.label(RichText::new(txt).small().color(col));
                     });
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(t("pw.dialog.pw2")).small().color(p.weak));
+                    let r2 = ui.add(field(&mut d.pw2, ""));
+                    enter = r2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if d.mode == VaultMode::Change { t("pw.dialog.change_title") } else { t("pw.manager.set_master") }
                 }
-            }
+            };
             if !d.error.is_empty() {
-                ui.colored_label(Color32::from_rgb(210, 50, 40), &d.error);
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(format!("⚠ {}", d.error)).color(p.danger)).wrap());
             }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.button(t("common.ok")).clicked() || enter {
-                    done = true;
-                }
-                if ui.button(t("common.cancel")).clicked() {
-                    cancel = true;
-                }
-            });
+            match crate::theme::ask_buttons(ui, &[(t("common.cancel"), Btn::Plain), (cta, Btn::Primary)]) {
+                Some(0) => cancel = true,
+                Some(_) => done = true,
+                None => done = enter,
+            }
         });
         if cancel {
             if d.mode == VaultMode::Unlock {

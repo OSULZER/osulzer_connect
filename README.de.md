@@ -178,7 +178,7 @@ Voraussetzung: Rust (stable). Unter Linux zusätzlich:
 
 ```sh
 sudo apt install build-essential pkg-config libssl-dev libgtk-3-dev libxkbcommon-dev \
-  libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+  libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libasound2-dev
 ```
 
 ```sh

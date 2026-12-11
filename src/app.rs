@@ -1372,6 +1372,7 @@ impl App {
             match e {
                 FileEvent::OpenEditor { local, remote, title } => self.actions.push(Action::OpenEditor(local, remote, title)),
                 FileEvent::Error(m) => self.win.error = Some(m),
+                FileEvent::TransfersDone => crate::sound::play(crate::sound::choice(&self.store.settings.ftp_done_sound, &self.store.settings.ftp_done_sound_file)),
                 FileEvent::Password { password, save } => {
                     let Some(s) = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.session.clone()) else { continue };
                     self.passwords.insert(session_key(&s), password.clone());

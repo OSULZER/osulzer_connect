@@ -23,6 +23,8 @@ pub struct Settings {
     pub confirm_close: bool,
     /// The flight through stars behind the start page.
     pub home_animation: bool,
+    /// A deliberately unfunny line under the name on the start page.
+    pub home_quips: bool,
     pub ssh_keepalive: bool,
     /// Program for "Edit with external editor" (empty: the desktop's default program).
     /// Write the debug log (settings folder, debug.log).
@@ -82,6 +84,10 @@ pub struct Settings {
     pub ftp_exists_upload: String,
     pub ftp_show_hidden: bool,
     pub ftp_clear_successful: bool,
+    /// The sound when a file tab's transfers are done: "off", a tone of `sound::TONES`, or "file".
+    pub ftp_done_sound: String,
+    /// The sound file for "file".
+    pub ftp_done_sound_file: String,
     pub ftp_timeout_secs: u64,
     pub ftp_reconnect_count: u32,
     pub ftp_reconnect_delay_secs: u64,
@@ -108,6 +114,7 @@ impl Default for Settings {
             backspace_ctrl_h: false,
             confirm_close: true,
             home_animation: true,
+            home_quips: true,
             ssh_keepalive: true,
             debug_log: false,
             remote_mode: "off".into(),
@@ -146,6 +153,8 @@ impl Default for Settings {
             ftp_exists_upload: "Ask".into(),
             ftp_show_hidden: true,
             ftp_clear_successful: false,
+            ftp_done_sound: "chime".into(),
+            ftp_done_sound_file: String::new(),
             ftp_timeout_secs: 20,
             ftp_reconnect_count: 2,
             ftp_reconnect_delay_secs: 5,

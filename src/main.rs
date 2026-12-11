@@ -30,6 +30,7 @@ mod keys;
 mod marks;
 mod monitor;
 mod session;
+mod sound;
 mod settingsui;
 mod sshlogin;
 mod agent;
