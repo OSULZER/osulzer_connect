@@ -45,11 +45,95 @@ pub struct QueueUi {
     pub height: f32,
     pub list: QueueTab,
     pub batch: Option<Batch>,
+    /// The waiting list is held while the person works in it (see `Hold`).
+    hold: Option<Hold>,
 }
 
 impl Default for QueueUi {
     fn default() -> Self {
-        QueueUi { open: true, height: 310.0, list: QueueTab::Queued, batch: None }
+        QueueUi { open: true, height: 310.0, list: QueueTab::Queued, batch: None, hold: None }
+    }
+}
+
+/// How long the waiting list stays held after the last move, click or scroll in it.
+const HOLD_FOR: Duration = Duration::from_secs(4);
+
+/// While the person points, clicks or scrolls in the waiting list, its rows stay where they are:
+/// a file that is done keeps its row (shown as done) instead of leaving it, new files come at the
+/// end. The transfers go on as before; only the tidying of the list waits. It ends with a click
+/// outside the list or `HOLD_FOR` without anything done in it.
+struct Hold {
+    /// The ids of the rows, in the order shown.
+    rows: Vec<u64>,
+    /// Each row's file as last seen in the queue, for when it has left the queue and its lists.
+    seen: std::collections::HashMap<u64, QueueItem>,
+    last: Instant,
+}
+
+impl Hold {
+    fn new(now: Instant) -> Hold {
+        Hold { rows: vec![], seen: Default::default(), last: now }
+    }
+
+    /// The rows the queue has now and the list not yet: at the end, in the queue's order (at
+    /// the start, all of them).
+    fn add_new<'a>(&mut self, queue: impl Iterator<Item = &'a QueueItem>) {
+        for it in queue {
+            if self.rows.len() >= SHOWN {
+                break;
+            }
+            if !self.seen.contains_key(&it.id) {
+                self.rows.push(it.id);
+                self.seen.insert(it.id, it.clone());
+            }
+        }
+    }
+
+    /// The file of row `index`: as it is in the queue, else as it ended (failed, or done), else
+    /// as last seen in the queue, marked done (a done file is not kept when the setting says so).
+    fn row(&mut self, index: usize, s: &crate::ftp::session::Shared) -> Option<QueueItem> {
+        let id = *self.rows.get(index)?;
+        if let Some(it) = s.queue.iter().find(|i| i.id == id) {
+            self.seen.insert(id, it.clone());
+            return Some(it.clone());
+        }
+        let ended = s.failed.iter().rev().find(|i| i.id == id).or_else(|| s.done.iter().rev().find(|i| i.id == id));
+        ended.cloned().or_else(|| {
+            self.seen.get(&id).cloned().map(|mut i| {
+                i.state = ItemState::Done;
+                i
+            })
+        })
+    }
+
+    /// A row the person took out of the list.
+    fn drop_row(&mut self, id: u64) {
+        self.rows.retain(|r| *r != id);
+        self.seen.remove(&id);
+    }
+}
+
+/// What happened in and around the waiting list this frame.
+#[derive(Clone, Copy, Default)]
+struct HoldInput {
+    /// The pointer moved, pressed or scrolled over the list.
+    active_inside: bool,
+    /// A press somewhere else (not in a menu opened from the list).
+    pressed_outside: bool,
+    /// A menu or popup is open (a row's context menu keeps the list held).
+    popup_open: bool,
+}
+
+/// When the list was last worked in if it stays held (`None`: it follows the queue again), given
+/// that time for a list held so far.
+fn hold_next(held: Option<Instant>, inp: HoldInput, now: Instant) -> Option<Instant> {
+    if inp.active_inside || (held.is_some() && inp.popup_open) {
+        return Some(now);
+    }
+    match held {
+        Some(_) if inp.pressed_outside => None,
+        Some(last) if now.duration_since(last) >= HOLD_FOR => None,
+        other => other,
     }
 }
 
@@ -168,6 +252,7 @@ pub fn queue_panel(ui: &mut egui::Ui, tab: &Tab, st: &mut QueueUi) {
         });
     });
     if !st.open {
+        st.hold = None;
         return;
     }
     // the cards may take at most half of the queue area; more scroll
@@ -175,7 +260,10 @@ pub fn queue_panel(ui: &mut egui::Ui, tab: &Tab, st: &mut QueueUi) {
     egui::ScrollArea::vertical().id_salt(("ftp_job_cards", tab.id)).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         job_cards(ui, tab, st);
     });
-    item_table(ui, tab, st.list);
+    if st.list != QueueTab::Queued {
+        st.hold = None;
+    }
+    item_table(ui, tab, st.list, &mut st.hold);
 }
 
 /// The jobs of the tab in their order: the first one runs and gets the connections, the ones
@@ -459,7 +547,7 @@ fn arrow_button(ui: &mut egui::Ui, a: Arrow) -> egui::Response {
 const SHOWN: usize = 5000;
 
 /// The files of the chosen list, with a context menu (cancel, retry, remove).
-fn item_table(ui: &mut egui::Ui, tab: &Tab, list: QueueTab) {
+fn item_table(ui: &mut egui::Ui, tab: &Tab, list: QueueTab, hold: &mut Option<Hold>) {
     fn pick(s: &crate::ftp::session::Shared, list: QueueTab) -> &Vec<QueueItem> {
         match list {
             QueueTab::Queued => &s.queue,
@@ -467,12 +555,40 @@ fn item_table(ui: &mut egui::Ui, tab: &Tab, list: QueueTab) {
             QueueTab::Done => &s.done,
         }
     }
+    // the waiting list: held while the person works in it, else following the queue
+    if list == QueueTab::Queued {
+        let area = ui.available_rect_before_wrap();
+        let inp = ui.input(|i| {
+            let inside = i.pointer.hover_pos().is_some_and(|p| area.contains(p));
+            let acted = i.pointer.delta() != Vec2::ZERO || i.pointer.any_pressed() || i.smooth_scroll_delta != Vec2::ZERO;
+            HoldInput { active_inside: inside && acted, pressed_outside: !inside && i.pointer.any_pressed(), popup_open: false }
+        });
+        let inp = HoldInput { popup_open: egui::Popup::is_any_open(ui.ctx()), ..inp };
+        // a press in a menu opened from the list is not a press outside it
+        let inp = HoldInput { pressed_outside: inp.pressed_outside && !inp.popup_open, ..inp };
+        let now = Instant::now();
+        match hold_next(hold.as_ref().map(|h| h.last), inp, now) {
+            None => *hold = None,
+            Some(last) => {
+                let s = lock(&tab.shared);
+                let h = hold.get_or_insert_with(|| Hold::new(now));
+                h.last = last;
+                h.add_new(s.queue.iter());
+                drop(s);
+                // the hold ends by itself: look again when its time is up
+                ui.ctx().request_repaint_after(HOLD_FOR);
+            }
+        }
+    }
     // Only the count is taken here. The table draws just the rows in view, and each of those
     // copies its one entry: a long list costs nothing while it is not scrolled through.
-    let (count, hidden) = {
-        let s = lock(&tab.shared);
-        let n = pick(&s, list).len();
-        (n.min(SHOWN), n.saturating_sub(SHOWN))
+    let (count, hidden) = match hold.as_ref() {
+        Some(h) => (h.rows.len(), 0),
+        None => {
+            let s = lock(&tab.shared);
+            let n = pick(&s, list).len();
+            (n.min(SHOWN), n.saturating_sub(SHOWN))
+        }
     };
     if hidden > 0 {
         // the list shows its first entries only; say so instead of looking complete
@@ -494,6 +610,7 @@ fn item_table(ui: &mut egui::Ui, tab: &Tab, list: QueueTab) {
         .sense(Sense::click())
         .cell_layout(Layout::left_to_right(Align::Center))
         .auto_shrink([false, false])
+        .column(Column::exact(22.0))
         .column(Column::initial(260.0).at_least(80.0).clip(true))
         .column(Column::initial(34.0))
         .column(Column::initial(260.0).at_least(80.0).clip(true))
@@ -501,7 +618,7 @@ fn item_table(ui: &mut egui::Ui, tab: &Tab, list: QueueTab) {
         .column(Column::initial(120.0))
         .column(Column::remainder().at_least(80.0).clip(true))
         .header(20.0, |mut h| {
-            for c in [t("ftp.ui.queue.col_local"), "", t("ftp.ui.queue.col_remote"), t("ftp.ui.queue.col_size"), t("ftp.ui.queue.col_progress"), t("ftp.ui.queue.col_status")] {
+            for c in ["", t("ftp.ui.queue.col_local"), "", t("ftp.ui.queue.col_remote"), t("ftp.ui.queue.col_size"), t("ftp.ui.queue.col_progress"), t("ftp.ui.queue.col_status")] {
                 h.col(|ui| {
                     ui.strong(c);
                 });
@@ -511,10 +628,13 @@ fn item_table(ui: &mut egui::Ui, tab: &Tab, list: QueueTab) {
             // the table's full width: a running row fills from the left as it progresses
             let full = body.ui_mut().max_rect();
             body.rows(20.0, count, |mut row| {
-                let entry = pick(&lock(&tab.shared), list).get(row.index()).cloned();
+                let entry = match hold.as_mut() {
+                    Some(h) => h.row(row.index(), &lock(&tab.shared)),
+                    None => pick(&lock(&tab.shared), list).get(row.index()).cloned(),
+                };
                 let Some(it) = entry.as_ref() else {
                     // the list got shorter since it was counted (a transfer just finished)
-                    for _ in 0..6 {
+                    for _ in 0..7 {
                         row.col(|_| {});
                     }
                     return;
@@ -534,6 +654,19 @@ fn item_table(ui: &mut egui::Ui, tab: &Tab, list: QueueTab) {
                         }
                     }
                 };
+                // ✕: a file on the way is cancelled, any other leaves the list
+                let running = matches!(it.state, ItemState::Active | ItemState::Asking);
+                row.col(|ui| {
+                    fx(ui);
+                    let tip = if running { t("ftp.ui.cancel") } else { t("ftp.ui.queue.remove") };
+                    if ui.add(egui::Button::new(RichText::new("✕").small().color(p.weak)).frame(false)).on_hover_text(tip).clicked() {
+                        if running {
+                            cancel.push(it.id);
+                        } else {
+                            remove.push(it.id);
+                        }
+                    }
+                });
                 row.col(|ui| {
                     fx(ui);
                     ui.label(it.local.display().to_string());
@@ -615,6 +748,11 @@ fn item_table(ui: &mut egui::Ui, tab: &Tab, list: QueueTab) {
             });
         });
     if !remove.is_empty() || !retry.is_empty() || !cancel.is_empty() {
+        if let Some(h) = hold.as_mut() {
+            for id in &remove {
+                h.drop_row(*id);
+            }
+        }
         let mut s = lock(&tab.shared);
         s.queue.retain(|i| !(remove.contains(&i.id) && i.state == ItemState::Queued));
         s.failed.retain(|i| !remove.contains(&i.id));
@@ -636,6 +774,53 @@ fn item_table(ui: &mut egui::Ui, tab: &Tab, list: QueueTab) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(id: u64) -> QueueItem {
+        QueueItem::new(id, Direction::Download, std::path::PathBuf::from(format!("C:/d/{id}.txt")), format!("/w/{id}.txt"), 1)
+    }
+
+    #[test]
+    fn the_held_list_keeps_its_rows_while_files_finish_and_puts_new_ones_last() {
+        let mut s = crate::ftp::session::Shared::default();
+        s.queue = (1..=4).map(item).collect();
+        let mut h = Hold::new(Instant::now());
+        h.add_new(s.queue.iter());
+        // 1 is done (kept in "done"), 2 failed, 3 done while done files are not kept
+        let mut one = s.queue.remove(0);
+        one.state = ItemState::Done;
+        s.done.push(one);
+        let mut two = s.queue.remove(0);
+        two.state = ItemState::Failed("x".into());
+        s.failed.push(two);
+        s.queue.remove(0);
+        s.queue.push(item(5));
+        h.add_new(s.queue.iter());
+        assert_eq!(h.rows, vec![1, 2, 3, 4, 5], "rows moved or the new file is not last");
+        let states: Vec<ItemState> = (0..5).map(|i| h.row(i, &s).unwrap().state).collect();
+        assert_eq!(states, vec![ItemState::Done, ItemState::Failed("x".into()), ItemState::Done, ItemState::Queued, ItemState::Queued]);
+        // a row taken out of the list leaves it
+        h.drop_row(4);
+        assert_eq!(h.rows, vec![1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn the_hold_starts_with_work_in_the_list_and_ends_outside_or_after_a_while() {
+        let t0 = Instant::now();
+        let inside = HoldInput { active_inside: true, ..Default::default() };
+        let idle = HoldInput::default();
+        // looking at the list without moving does not hold it
+        assert_eq!(hold_next(None, idle, t0), None);
+        assert_eq!(hold_next(None, inside, t0), Some(t0));
+        // held a little longer after the pointer left, then let go
+        assert_eq!(hold_next(Some(t0), idle, t0 + Duration::from_secs(1)), Some(t0));
+        assert_eq!(hold_next(Some(t0), idle, t0 + HOLD_FOR), None);
+        // a click elsewhere lets go at once, unless it is in the list's menu
+        assert_eq!(hold_next(Some(t0), HoldInput { pressed_outside: true, ..Default::default() }, t0), None);
+        let t1 = t0 + HOLD_FOR * 3;
+        assert_eq!(hold_next(Some(t0), HoldInput { popup_open: true, ..Default::default() }, t1), Some(t1));
+        // a menu open elsewhere does not start a hold
+        assert_eq!(hold_next(None, HoldInput { popup_open: true, ..Default::default() }, t0), None);
+    }
 
     #[test]
     fn fmt_duration_reads_naturally() {

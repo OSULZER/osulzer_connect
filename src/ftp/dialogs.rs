@@ -101,13 +101,13 @@ pub fn file_dialog(ctx: &egui::Context, slot: &mut Option<Dialog>) -> Option<Dia
             Dialog::Mkdir { name, side } => {
                 let where_ = if *side == Side::Local { t("ftp.dlg.where.local_cap") } else { t("ftp.dlg.where.remote_cap") };
                 dialog_header(ui, Tone::Info, "📁", t("ftp.dlg.mkdir.title"), where_);
-                ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 6))).request_focus();
+                new_name_field(ui, name, false);
                 ok |= ui.input(|i| i.key_pressed(egui::Key::Enter));
             }
             Dialog::NewFile { name, side } => {
                 let where_ = if *side == Side::Local { t("ftp.dlg.where.local_cap") } else { t("ftp.dlg.where.remote_cap") };
                 dialog_header(ui, Tone::Info, "📄", t("ftp.dlg.newfile.title"), where_);
-                ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 6))).request_focus();
+                new_name_field(ui, name, true);
                 ok |= ui.input(|i| i.key_pressed(egui::Key::Enter));
             }
             Dialog::Rename { old, new, .. } => {
@@ -201,12 +201,41 @@ pub fn file_dialog(ctx: &egui::Context, slot: &mut Option<Dialog>) -> Option<Dia
         cancel = true;
     }
     if ok && !matches!(&d, Dialog::Chmod { mode, .. } if chmod_bits(mode).is_none()) {
+        name_selected_reset(ctx);
         return Some(d);
     }
-    if !cancel {
+    if cancel {
+        name_selected_reset(ctx);
+    } else {
         *slot = Some(d);
     }
     None
+}
+
+/// Remembers that the proposed name of the open dialog was selected once.
+fn name_selected_id() -> egui::Id {
+    egui::Id::new("ftp_dialog_name_selected")
+}
+
+fn name_selected_reset(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<bool>(name_selected_id()));
+}
+
+/// The name field of "New folder" and "New file": it has the keyboard, and when the dialog opens the
+/// proposed name is selected (a file's without its extension), so typing replaces it.
+fn new_name_field(ui: &mut egui::Ui, name: &mut String, keep_extension: bool) {
+    let out = egui::TextEdit::singleline(name).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 6)).show(ui);
+    out.response.request_focus();
+    if !ui.data(|d| d.get_temp::<bool>(name_selected_id()).unwrap_or(false)) {
+        ui.data_mut(|d| d.insert_temp(name_selected_id(), true));
+        let end = match name.rfind('.') {
+            Some(p) if keep_extension && p > 0 => name[..p].chars().count(),
+            _ => name.chars().count(),
+        };
+        let mut state = out.state;
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+        state.store(ui.ctx(), out.response.response.id);
+    }
 }
 
 // ------------------------------------------------------------------ questions of the core
@@ -564,6 +593,47 @@ pub fn hostkey_refused_modal(ctx: &egui::Context, r: &HostKeyRefusal, tab_name: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dialog_frame(ctx: &egui::Context, slot: &mut Option<Dialog>, events: Vec<egui::Event>) -> Option<Dialog> {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 700.0))), events, ..Default::default() };
+        let mut done = None;
+        let mut out = ctx.run_ui(raw, |ui| done = file_dialog(ui.ctx(), slot));
+        out.textures_delta.clear();
+        done
+    }
+
+    fn typed(s: &str) -> Vec<egui::Event> {
+        vec![egui::Event::Text(s.into())]
+    }
+
+    #[test]
+    fn typing_replaces_the_proposed_name_of_a_new_folder_or_file() {
+        let ctx = egui::Context::default();
+        let mut slot = Some(Dialog::Mkdir { side: Side::Local, name: "Neuer Ordner".into() });
+        dialog_frame(&ctx, &mut slot, vec![]);
+        dialog_frame(&ctx, &mut slot, typed("B"));
+        dialog_frame(&ctx, &mut slot, typed("ilder"));
+        assert!(matches!(&slot, Some(Dialog::Mkdir { name, .. }) if name == "Bilder"), "the name was not replaced");
+        // a file keeps its extension
+        let ctx = egui::Context::default();
+        let mut slot = Some(Dialog::NewFile { side: Side::Remote, name: "neue-datei.txt".into() });
+        dialog_frame(&ctx, &mut slot, vec![]);
+        dialog_frame(&ctx, &mut slot, typed("index"));
+        assert!(matches!(&slot, Some(Dialog::NewFile { name, .. }) if name == "index.txt"), "the extension was not kept");
+    }
+
+    #[test]
+    fn a_dialog_closed_with_escape_selects_the_name_of_the_next_one() {
+        let ctx = egui::Context::default();
+        let mut slot = Some(Dialog::Mkdir { side: Side::Local, name: "Neuer Ordner".into() });
+        dialog_frame(&ctx, &mut slot, vec![]);
+        dialog_frame(&ctx, &mut slot, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        assert!(slot.is_none());
+        let mut slot = Some(Dialog::Mkdir { side: Side::Local, name: "Neuer Ordner".into() });
+        dialog_frame(&ctx, &mut slot, vec![]);
+        dialog_frame(&ctx, &mut slot, typed("x"));
+        assert!(matches!(&slot, Some(Dialog::Mkdir { name, .. }) if name == "x"));
+    }
 
     #[test]
     fn rights_are_read_as_octal_and_nothing_else() {
