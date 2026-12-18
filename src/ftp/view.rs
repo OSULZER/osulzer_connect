@@ -797,7 +797,7 @@ impl FileTab {
                 acts.push(Act::Refresh(Side::Remote));
             }
             let r = ui.add(egui::TextEdit::singleline(&mut self.remote_view.path_edit).desired_width(f32::INFINITY));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if r.lost_focus() && enter_taken(ui) {
                 acts.push(Act::Goto(Side::Remote, self.remote_view.path_edit.clone()));
             }
         });
@@ -1890,7 +1890,7 @@ fn path_row(ui: &mut egui::Ui, title: &str, view: &mut ListView, side: Side, act
         }
         let star_w = if favs.is_some() { 30.0 } else { 0.0 };
         let r = ui.add(egui::TextEdit::singleline(&mut view.path_edit).desired_width((ui.available_width() - 150.0 - star_w).max(80.0)));
-        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        if r.lost_focus() && enter_taken(ui) {
             acts.push(Act::Goto(side, view.path_edit.clone()));
         }
         // the star marks the open folder as a favourite (not the list of drives)
@@ -2260,6 +2260,12 @@ fn shift_range(anchor: Option<usize>, i: usize, len: usize) -> (usize, usize) {
     if a <= i { (a, i) } else { (i, a) }
 }
 
+/// Enter was pressed, and it is taken: a path field confirmed with it must not leave it to the list
+/// below, which would open its selected folder too (inside the folder just typed).
+fn enter_taken(ui: &egui::Ui) -> bool {
+    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+}
+
 /// The usual list keys: letters jump to names, arrows, Home/End, Page Up/Down (Shift extends),
 /// Ctrl+A, Enter, Backspace / Alt+Up (folder up), Delete, F2, F5, Escape, Ctrl+Shift+N.
 fn list_keys(ui: &mut egui::Ui, arranged: &[&Entry], view: &mut ListView, side: Side, can_transfer: bool, menu_acts: &mut Vec<Act>) {
@@ -2445,6 +2451,62 @@ mod tests {
         l.step(true, false);
         assert_eq!(l.dir, inner);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn view_frame(ctx: &egui::Context, ft: &mut FileTab, events: Vec<egui::Event>) {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 700.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ft.ui(ui);
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    fn key(k: egui::Key) -> egui::Event {
+        egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// A path typed into the local path field and confirmed with Enter opens that folder, and not
+    /// also the folder that was selected in the list before (which made `\\server\share\.bun`).
+    #[test]
+    fn enter_in_the_path_field_opens_the_path_and_not_the_selected_folder_inside_it() {
+        let base = std::env::temp_dir().join(format!("osulzer-connect-path-enter-{}", std::process::id()));
+        let (home, target) = (base.join("home"), base.join("share"));
+        std::fs::create_dir_all(home.join(".bun")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let ctx = egui::Context::default();
+        let mut ft = FileTab::demo(1, globals());
+        ft.local = LocalSide::new(home.clone(), true);
+        ft.local.view.selected.insert(".bun".into());
+        ft.focus = Side::Local;
+        view_frame(&ctx, &mut ft, vec![]);
+        // find the local path field: the field whose text a typed letter changes
+        let mut found = false;
+        'scan: for y in (0..120).step_by(4) {
+            for x in (40..560).step_by(40) {
+                let p = egui::pos2(x as f32, y as f32);
+                let click = vec![
+                    egui::Event::PointerMoved(p),
+                    egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                    egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                ];
+                view_frame(&ctx, &mut ft, click);
+                let before = ft.local.view.path_edit.clone();
+                view_frame(&ctx, &mut ft, vec![egui::Event::Text("Q".into())]);
+                if ft.local.view.path_edit != before {
+                    found = true;
+                    break 'scan;
+                }
+            }
+        }
+        assert!(found, "no local path field found");
+        assert!(ft.local.view.selected.contains(".bun"), "the folder in the list is no longer selected");
+        ft.local.view.path_edit = target.display().to_string();
+        view_frame(&ctx, &mut ft, vec![key(egui::Key::Enter)]);
+        view_frame(&ctx, &mut ft, vec![]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(ft.local.dir, local::normalize(&target), "Enter also opened the selected folder");
     }
 
     #[test]
