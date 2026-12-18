@@ -485,7 +485,9 @@ impl App {
                     }
                     let r = ui.add(field(&mut d.pw1, t("pw.master_password_hint")));
                     r.request_focus();
-                    enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    // the field takes the focus back every frame, so lost_focus() never fires: read Enter directly,
+                    // as the other question windows do
+                    enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) && !d.pw1.is_empty();
                     t("pw.lock.unlock")
                 }
                 VaultMode::Create | VaultMode::Change => {

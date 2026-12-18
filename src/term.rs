@@ -140,6 +140,8 @@ pub struct Terminal {
     /// Input, resizes and the shutdown for the program in the pseudo terminal.
     io: EventLoopSender,
     pub title: String,
+    /// The folder the shell on the server is in, as it last told (see `session::shell_setup`).
+    pub remote_dir: Option<String>,
     pub exited: Option<String>,
     size: Size,
     cell: Vec2,
@@ -218,6 +220,7 @@ impl Terminal {
             woken,
             io,
             title: title.to_string(),
+            remote_dir: None,
             exited: None,
             size: Size { cols: 80, lines: 24 },
             cell: Vec2::new(8.0, 16.0),
@@ -376,6 +379,11 @@ impl Terminal {
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 TEvent::Title(t) => {
+                    // not a title: the folder the shell is in, for the status bar
+                    if let Some(d) = t.strip_prefix(crate::session::DIR_TITLE) {
+                        self.remote_dir = Some(d.to_string());
+                        continue;
+                    }
                     crate::dlog!("term", "title -> {t:?}");
                     if !self.lock_title {
                         self.title = t
@@ -640,7 +648,9 @@ impl Terminal {
             let mut t = self.term.lock();
             let offset = t.grid().display_offset();
             if resp.drag_started_by(egui::PointerButton::Primary) {
-                if let Some(pos) = resp.interact_pointer_pos() {
+                // egui reports the drag only once the pointer has moved a few points: the selection
+                // starts where the button went down, not where the pointer is by then
+                if let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
                     let (p, s) = point_at(pos, offset);
                     t.selection = Some(Selection::new(SelectionType::Simple, p, s));
                 }
@@ -906,6 +916,13 @@ impl Terminal {
                 run_start = (col, row);
                 run_color = fg;
                 run.push(c);
+            } else if let Some(dots) = braille_dots(c) {
+                // drawn as dots on the cell, not from a font: few fonts have them, and none fill the cell
+                let r = (cw * 0.5).min(ch * 0.25) * 0.32;
+                for (dx, dy) in dots {
+                    let centre = Pos2::new(x + cw * (0.25 + 0.5 * dx as f32), y + ch * (0.125 + 0.25 * dy as f32));
+                    painter.circle_filled(centre, r, fg);
+                }
             } else if c != ' ' && c != '\0' {
                 painter.text(crect.center(), egui::Align2::CENTER_CENTER, c.to_string(), font.clone(), fg);
             }
@@ -964,6 +981,15 @@ impl Terminal {
         }
         out
     }
+}
+
+/// The raised dots of a Braille character (U+2800..U+28FF) as (column 0..2, row 0..4) in its
+/// 2 x 4 grid; None for any other character. Bits 0-5 are dots 1-6 (left column top down, then the
+/// right one), bits 6 and 7 the bottom row.
+fn braille_dots(c: char) -> Option<impl Iterator<Item = (u8, u8)>> {
+    let bits = (c as u32).checked_sub(0x2800).filter(|b| *b <= 0xFF)?;
+    const PLACE: [(u8, u8); 8] = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3)];
+    Some((0..8).filter(move |i| bits & (1 << i) != 0).map(|i| PLACE[i]))
 }
 
 /// An xterm mouse report: SGR form (`ESC [ < b ; x ; y M/m`) or the classic X10 form.
@@ -1216,6 +1242,19 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn braille_characters_become_their_dots() {
+        let dots = |c| braille_dots(c).map(|d| d.collect::<Vec<_>>());
+        assert_eq!(dots('\u{2800}'), Some(vec![])); // the blank pattern
+        assert_eq!(dots('\u{2801}'), Some(vec![(0, 0)])); // dot 1, top left
+        assert_eq!(dots('\u{2808}'), Some(vec![(1, 0)])); // dot 4, top right
+        assert_eq!(dots('\u{2840}'), Some(vec![(0, 3)])); // dot 7, bottom left
+        assert_eq!(dots('\u{2880}'), Some(vec![(1, 3)])); // dot 8, bottom right
+        assert_eq!(dots('\u{28FF}').map(|d| d.len()), Some(8));
+        assert_eq!(dots('M'), None);
+        assert_eq!(dots('\u{2900}'), None);
+    }
 
     #[test]
     fn telling_the_size_again_goes_through_another_size_and_ends_at_the_real_one() {

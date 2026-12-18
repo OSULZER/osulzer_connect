@@ -289,6 +289,9 @@ pub struct App {
     /// The session list was clicked last (Delete deletes the marked ones, the terminal waits);
     /// cleared by a press anywhere else, by opening a session, or when the list is not shown.
     pub marks_active: bool,
+    /// The SFTP sidebar list was clicked last: its keys (F5, Delete, Enter, arrows ...) go to it, the
+    /// terminal waits; cleared by a press anywhere else or when the SFTP section is not shown.
+    pub sftp_side_active: bool,
     /// The tab that was active last frame (its sidebar section is saved and brought back).
     pub side_tab: u64,
     pub split: Split,
@@ -387,6 +390,17 @@ impl App {
                 break;
             }
         }
+        // Last in line for the terminal: a font with many symbols (⚕, ❯, arrows, shapes) that neither the
+        // terminal font nor egui's own fonts have; else they show as an empty box.
+        for p in ["C:\\Windows\\Fonts\\seguisym.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf"] {
+            if let Ok(bytes) = std::fs::read(p) {
+                fonts.font_data.insert("termsymbols".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                    f.push("termsymbols".into());
+                }
+                break;
+            }
+        }
         crate::theme::install_fonts(&mut fonts);
         cc.egui_ctx.set_fonts(fonts);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -406,6 +420,7 @@ impl App {
             drop_folder: None,
             list_counts: HashMap::new(),
             marks_active: false,
+            sftp_side_active: false,
             side_tab: 0,
             split: Split::Single,
             multiexec: false,
@@ -552,7 +567,7 @@ impl App {
                 }
                 Some("term-colors") => {
                     // a terminal with colored backgrounds, inverse text and non-ASCII characters
-                    let line = "Write-Host ('{0}[41;97m RED RED {0}[44m BLUE {0}[42;30m GREEN {0}[0m plain {0}[7m inverse {0}[0m' -f [char]27); Write-Host ('{0}[45m          {0}[0m  gap  {0}[46;30m wide: \u{4e2d}\u{6587} {0}[0m \u{e4}\u{f6}\u{fc} \u{2500}\u{2502}\u{250c}' -f [char]27)";
+                    let line = "Write-Host ('{0}[41;97m RED RED {0}[44m BLUE {0}[42;30m GREEN {0}[0m plain {0}[7m inverse {0}[0m' -f [char]27); Write-Host ('{0}[45m          {0}[0m  gap  {0}[46;30m wide: \u{4e2d}\u{6587} {0}[0m \u{e4}\u{f6}\u{fc} \u{2500}\u{2502}\u{250c}' -f [char]27); Write-Host ('\u{2695} braille: \u{28ff}\u{28ff}\u{2847}\u{28b8}\u{2836}\u{2801}\u{2808}\u{2840}\u{2880}\u{2800}| \u{2591}\u{2592}\u{2593}\u{2588} \u{276f}')";
                     let (program, args) = if cfg!(windows) {
                         ("powershell".to_string(), vec!["-NoProfile".to_string(), "-NoExit".into(), "-Command".into(), line.into()])
                     } else {
@@ -1351,8 +1366,14 @@ impl App {
         if self.side != Side::Sessions || !self.store.settings.show_sidebar || self.compact {
             self.marks_active = false;
         }
+        if self.side != Side::Sftp || !self.store.settings.show_sidebar || self.compact {
+            self.sftp_side_active = false;
+        }
         let shown = self.store.settings.show_sidebar && !self.compact;
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        if let Some(f) = tab.file_tab_mut() {
+            f.keys_in_sidebar = self.sftp_side_active;
+        }
         // the SFTP section not on screen: a menu opened there must not show up later
         if !(shown && self.side == Side::Sftp) && !matches!(tab.kind, TabKind::Files(_)) && tab.view == TabView::Terminal {
             if let Some(f) = tab.files.as_mut() {

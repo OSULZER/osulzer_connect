@@ -410,6 +410,9 @@ fn advanced_page(ui: &mut egui::Ui, s: &mut Session) {
                 ui.checkbox(&mut s.compression, t("ui.adv.compression"));
                 ui.checkbox(&mut s.sftp_browser, t("ui.adv.sftp"));
             });
+            ui.add_enabled(s.command.trim().is_empty(), egui::Checkbox::new(&mut s.show_dir, t("ui.adv.show_dir")))
+                .on_hover_text(t("ui.adv.show_dir_tip"))
+                .on_disabled_hover_text(t("ui.adv.show_dir_off"));
             ui.horizontal(|ui| {
                 ui.label(t("ui.adv.command"));
                 ui.add(egui::TextEdit::singleline(&mut s.command).desired_width(320.0));

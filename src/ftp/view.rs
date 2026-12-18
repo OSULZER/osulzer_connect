@@ -263,6 +263,8 @@ pub struct FileTab {
     /// The sidebar's narrow list: selection, sort and filter are copied from `remote_view`;
     /// rename in place, typed letters and scrolling are its own.
     side_view: ListView,
+    /// The sidebar's list has the keyboard: the panes of the full view leave the list keys alone.
+    pub keys_in_sidebar: bool,
     remote_entries: Vec<Entry>,
     remote_dir: String,
     remote_error: Option<String>,
@@ -394,6 +396,7 @@ impl FileTab {
             local: LocalSide::new(dir, hidden),
             remote_view: ListView::default(),
             side_view: ListView::default(),
+            keys_in_sidebar: false,
             remote_entries: vec![],
             remote_dir: String::new(),
             remote_error: None,
@@ -761,7 +764,9 @@ impl FileTab {
 
     /// The narrow server list of the sidebar's SFTP section: same connection and folder as the
     /// tab's own view. `alone`: that view is not on screen, so its menu and questions show from here.
-    pub fn side_ui(&mut self, ui: &mut egui::Ui, alone: bool) -> Vec<FileEvent> {
+    /// `focused`: the sidebar was clicked last, so the list keys (F5, Delete, Enter, arrows ...) are its.
+    pub fn side_ui(&mut self, ui: &mut egui::Ui, alone: bool, focused: bool) -> Vec<FileEvent> {
+        self.keys_in_sidebar = focused;
         // counted once per frame: by `ui` when the tab's view is drawn too
         if alone {
             self.frames += 1;
@@ -810,7 +815,7 @@ impl FileTab {
         v.cursor = self.remote_view.cursor;
         v.filter = std::mem::take(&mut self.remote_view.filter);
         let table = ui.allocate_ui(Vec2::new(ui.available_width(), avail), |ui| {
-            let lt = ListTarget { drag_from: None, focused: false, drop_dir: &mut drop, compact: true };
+            let lt = ListTarget { drag_from: None, focused, drop_dir: &mut drop, compact: true };
             file_table(ui, ("ftp_side_table", self.id), &self.remote_entries, &mut v, Side::Remote, parent_row, false, &mut acts, lt);
         });
         free_space_menu(ui, table.response.rect, Side::Remote, &mut acts);
@@ -1063,7 +1068,7 @@ impl FileTab {
     fn local_pane(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         self.pane_rects[0] = ui.max_rect();
         let drag_from = self.drag.as_ref().map(|(s, _)| *s);
-        let focused = self.focus == Side::Local;
+        let focused = self.focus == Side::Local && !self.keys_in_sidebar;
         let mut drop: Option<String> = None;
         let favs = self.globals.favs();
         // in a narrow list the rail would leave no room for the names
@@ -1109,7 +1114,7 @@ impl FileTab {
     fn remote_pane(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         self.pane_rects[1] = ui.max_rect();
         let drag_from = self.drag.as_ref().map(|(s, _)| *s);
-        let focused = self.focus == Side::Remote;
+        let focused = self.focus == Side::Remote && !self.keys_in_sidebar;
         let mut drop: Option<String> = None;
         let state = lock(&self.tab.shared).state();
         let hist = self.history.clone();
@@ -2473,6 +2478,8 @@ mod tests {
 
     thread_local! {
         static SIDE_WITH_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The sidebar has the keyboard (clicked last), as the app tells it.
+        static SIDE_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[test]
@@ -2485,17 +2492,18 @@ mod tests {
     fn side_frame(ctx: &egui::Context, ft: &mut FileTab, events: Vec<egui::Event>) {
         let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(if SIDE_WITH_MAIN.with(|c| c.get()) { 1200.0 } else { 260.0 }, 700.0))), events, ..Default::default() };
         let both = SIDE_WITH_MAIN.with(|c| c.get());
+        let keys = SIDE_KEYS.with(|c| c.get());
         let mut out = ctx.run_ui(raw, |ui| {
             if both {
                 // the tab's own file view on screen too (SSH tab on "Both", or an FTP tab)
                 egui::Panel::left("test_side").exact_size(260.0).show(ui, |ui| {
-                    ft.side_ui(ui, false);
+                    ft.side_ui(ui, false, keys);
                 });
                 egui::CentralPanel::default().show(ui, |ui| {
                     ft.ui(ui);
                 });
             } else {
-                ft.side_ui(ui, true);
+                ft.side_ui(ui, true, keys);
             }
         });
         out.textures_delta.clear();
@@ -2560,6 +2568,24 @@ mod tests {
         let mut got: Vec<&String> = ft.remote_view.selected.iter().collect();
         got.sort();
         assert_eq!(got, vec![long_a, long_b, "css"], "Ctrl+click adds to the marks, also on a cut name");
+    }
+
+    #[test]
+    fn the_sidebar_list_takes_the_keys_only_when_it_has_the_keyboard() {
+        let ctx = egui::Context::default();
+        let mut ft = FileTab::demo(1, globals());
+        side_frame(&ctx, &mut ft, vec![]);
+        side_row_y(&ctx, &mut ft, "wp-config.php");
+        let delete = vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        // the terminal has the keyboard: Delete is its, the list asks nothing
+        SIDE_KEYS.with(|c| c.set(false));
+        side_frame(&ctx, &mut ft, delete.clone());
+        assert!(ft.dialog.is_none(), "the list took a key meant for the terminal");
+        // clicked last: Delete asks whether to delete the marked file
+        SIDE_KEYS.with(|c| c.set(true));
+        side_frame(&ctx, &mut ft, delete);
+        SIDE_KEYS.with(|c| c.set(false));
+        assert!(matches!(ft.dialog, Some(Dialog::Delete { .. })), "Delete in the sidebar list did nothing");
     }
 
     #[test]

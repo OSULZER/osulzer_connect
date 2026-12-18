@@ -1,0 +1,221 @@
+{
+  "sessions": [
+    {
+      "name": "web01 - Shop",
+      "folder": "Kunden/Bäckerei Huber",
+      "kind": "Ssh",
+      "host": "web01.example.com",
+      "user": "deploy",
+      "port": 22,
+      "sftp_browser": true
+    },
+    {
+      "name": "web02 - Testsystem",
+      "folder": "Kunden/Bäckerei Huber",
+      "kind": "Ssh",
+      "host": "web02.example.com",
+      "user": "deploy",
+      "port": 22,
+      "sftp_browser": true
+    },
+    {
+      "name": "Website-Dateien",
+      "folder": "Kunden/Bäckerei Huber",
+      "kind": "Sftp",
+      "host": "web01.example.com",
+      "user": "deploy",
+      "port": 22
+    },
+    {
+      "name": "db01",
+      "folder": "Kunden/Gärtnerei Maier",
+      "kind": "Ssh",
+      "host": "db01.example.net",
+      "user": "admin",
+      "port": 22
+    },
+    {
+      "name": "Website (FTP)",
+      "folder": "Kunden/Gärtnerei Maier",
+      "kind": "Ftp",
+      "host": "ftp.example.net",
+      "user": "maier-web",
+      "port": 21
+    },
+    {
+      "name": "Büro-PC",
+      "folder": "Kunden/Gärtnerei Maier",
+      "kind": "Rdp",
+      "host": "office.example.net",
+      "user": "anna",
+      "port": 3389
+    },
+    {
+      "name": "nas",
+      "folder": "Heimnetz",
+      "kind": "Ssh",
+      "host": "nas.heim.example.net",
+      "user": "anna",
+      "port": 22,
+      "sftp_browser": true
+    },
+    {
+      "name": "pi-hole",
+      "folder": "Heimnetz",
+      "kind": "Ssh",
+      "host": "pihole.heim.example.net",
+      "user": "pi",
+      "port": 22
+    },
+    {
+      "name": "proxmox",
+      "folder": "Heimnetz",
+      "kind": "Ssh",
+      "host": "pve.heim.example.net",
+      "user": "root",
+      "port": 22
+    },
+    {
+      "name": "medien-pc",
+      "folder": "Heimnetz",
+      "kind": "Rdp",
+      "host": "media.heim.example.net",
+      "user": "anna",
+      "port": 3389
+    },
+    {
+      "name": "backup01",
+      "folder": "Server",
+      "kind": "Ssh",
+      "host": "backup01.example.org",
+      "user": "backup",
+      "port": 2222
+    },
+    {
+      "name": "mail01",
+      "folder": "Server",
+      "kind": "Ssh",
+      "host": "mail01.example.org",
+      "user": "admin",
+      "port": 22
+    },
+    {
+      "name": "monitoring",
+      "folder": "Server",
+      "kind": "Ssh",
+      "host": "mon.example.org",
+      "user": "admin",
+      "port": 22
+    },
+    {
+      "name": "Download-Spiegel",
+      "folder": "Server",
+      "kind": "Ftp",
+      "host": "mirror.example.org",
+      "user": "anonymous",
+      "port": 21
+    },
+    {
+      "name": "Ubuntu (WSL)",
+      "folder": "",
+      "kind": "Wsl",
+      "host": "",
+      "user": "",
+      "port": 0
+    },
+    {
+      "name": "git.example.org",
+      "folder": "",
+      "kind": "Ssh",
+      "host": "git.example.org",
+      "user": "git",
+      "port": 22
+    }
+  ],
+  "folders": [],
+  "folder_colors": {
+    "Kunden": [
+      61,
+      201,
+      176
+    ],
+    "Heimnetz": [
+      240,
+      181,
+      74
+    ],
+    "Server": [
+      155,
+      123,
+      255
+    ]
+  },
+  "recent": [
+    {
+      "name": "web01 - Shop",
+      "folder": "Kunden/Bäckerei Huber",
+      "kind": "Ssh",
+      "host": "web01.example.com",
+      "user": "deploy",
+      "port": 22,
+      "sftp_browser": true
+    },
+    {
+      "name": "nas",
+      "folder": "Heimnetz",
+      "kind": "Ssh",
+      "host": "nas.heim.example.net",
+      "user": "anna",
+      "port": 22,
+      "sftp_browser": true
+    },
+    {
+      "name": "db01",
+      "folder": "Kunden/Gärtnerei Maier",
+      "kind": "Ssh",
+      "host": "db01.example.net",
+      "user": "admin",
+      "port": 22
+    },
+    {
+      "name": "backup01",
+      "folder": "Server",
+      "kind": "Ssh",
+      "host": "backup01.example.org",
+      "user": "backup",
+      "port": 2222
+    },
+    {
+      "name": "Büro-PC",
+      "folder": "Kunden/Gärtnerei Maier",
+      "kind": "Rdp",
+      "host": "office.example.net",
+      "user": "anna",
+      "port": 3389
+    },
+    {
+      "name": "Website-Dateien",
+      "folder": "Kunden/Bäckerei Huber",
+      "kind": "Sftp",
+      "host": "web01.example.com",
+      "user": "deploy",
+      "port": 22
+    }
+  ],
+  "last_open": [
+    {
+      "name": "web01 - Shop",
+      "folder": "Kunden/Bäckerei Huber",
+      "kind": "Ssh",
+      "host": "web01.example.com",
+      "user": "deploy",
+      "port": 22,
+      "sftp_browser": true
+    }
+  ],
+  "settings": {
+    "dark": true,
+    "language": "de",
+    "settings_rev": 99
+  }
+}

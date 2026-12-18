@@ -342,6 +342,10 @@ impl App {
                 let info = match (&tab.kind, &tab.session) {
                     (TabKind::Home, _) => t("ui.status.home").to_string(),
                     (TabKind::Rdp(r), _) => r.status(),
+                    (TabKind::Term(term), Some(s)) if s.kind.needs_host() && term.remote_dir.is_some() => {
+                        // the folder the shell is in, left of who is logged in where
+                        format!("{} {}  •  📁 {}  •  {}:{}", s.kind.icon(), s.kind.label(), term.remote_dir.as_deref().unwrap_or_default(), s.target(), s.port)
+                    }
                     (_, Some(s)) if s.kind.needs_host() => format!("{} {}  •  {}:{}", s.kind.icon(), s.kind.label(), s.target(), s.port),
                     _ => tab.label(),
                 };
@@ -437,7 +441,12 @@ impl App {
         };
         ui.label(RichText::new(f.site.display()).small().weak());
         ui.add_space(2.0);
-        let events = f.side_ui(ui, alone);
+        // a press in this section gives it the keyboard, a press anywhere else gives it back
+        let area = ui.max_rect();
+        if let Some(p) = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }) {
+            self.sftp_side_active = area.contains(p);
+        }
+        let events = f.side_ui(ui, alone, self.sftp_side_active);
         self.file_events(id, events);
     }
 
@@ -1333,7 +1342,7 @@ impl App {
 
     pub fn term_pane(&mut self, ui: &mut egui::Ui, i: usize, rect: egui::Rect) {
         let pal = self.palette();
-        let focused = i == self.active && !self.dialog_open() && !self.marks_active && self.tabs[i].terminal_gets_keys();
+        let focused = i == self.active && !self.dialog_open() && !self.marks_active && !self.sftp_side_active && self.tabs[i].terminal_gets_keys();
         let id = self.tabs[i].id;
         // Remote monitoring bar under SSH terminals.
         let mut show_overview_again = false;

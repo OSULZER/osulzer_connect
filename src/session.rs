@@ -116,6 +116,9 @@ pub struct Session {
     pub private_key: String,
     pub jump_host: String,
     pub sftp_browser: bool,
+    /// Start bash on the server so that it tells the app its folder after every command (shown in
+    /// the status bar) and prompts with a short "$ " (see `shell_setup`).
+    pub show_dir: bool,
     // Shell / WSL
     pub shell: String,
     pub startup: String,
@@ -176,6 +179,7 @@ impl Default for Session {
             private_key: String::new(),
             jump_host: String::new(),
             sftp_browser: true,
+            show_dir: true,
             shell: String::new(),
             startup: String::new(),
             workdir: String::new(),
@@ -482,6 +486,9 @@ impl Session {
                     a.push("-t".into());
                     let cmd = if self.keep_open { format!("{}; exec $SHELL -l", self.command.trim()) } else { self.command.trim().to_string() };
                     a.push(cmd);
+                } else if self.show_dir {
+                    a.push("-t".into());
+                    a.push(shell_setup());
                 }
                 Launch::Terminal { program: "ssh".into(), args: a }
             }
@@ -634,9 +641,72 @@ pub fn import_ssh_config(text: &str) -> Vec<Session> {
     out
 }
 
+/// The window title a shell started by `shell_setup` sends after every command: the rest is its folder.
+pub const DIR_TITLE: &str = "osulzer-dir:";
+
+/// What bash reads instead of the person's start files: those first, as a login shell would, then
+/// a short "$ " prompt and the folder told to the app (as a title starting with `DIR_TITLE`) before
+/// every prompt. It deletes itself.
+const SHELL_RC: &str = r#"[ -f /etc/profile ] && . /etc/profile
+if [ -f ~/.bash_profile ]; then . ~/.bash_profile
+elif [ -f ~/.bash_login ]; then . ~/.bash_login
+elif [ -f ~/.profile ]; then . ~/.profile
+elif [ -f ~/.bashrc ]; then . ~/.bashrc
+fi
+rm -f "$OSULZER_RC"; unset OSULZER_RC
+__osulzer_dir() { local d=$PWD; case $d in "$HOME"|"$HOME"/*) d="~${d#"$HOME"}";; esac; printf '\033]2;osulzer-dir:%s\007' "$d"; }
+PROMPT_COMMAND="__osulzer_dir${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+PS1='\$ '
+"#;
+
+/// The command ssh runs on the server for an SSH session with `show_dir`: when the person's
+/// login shell is bash, bash with `SHELL_RC`; otherwise, or when that cannot be set up (no
+/// mktemp or base64), their login shell as usual. Written for any login shell (sh, bash, zsh, fish,
+/// csh): one `exec sh -c '...'` without single quotes or backslashes inside, the start file in base64.
+pub fn shell_setup() -> String {
+    use base64::Engine as _;
+    let rc = base64::engine::general_purpose::STANDARD.encode(SHELL_RC);
+    format!(
+        "exec sh -c 'case \"${{SHELL##*/}}\" in bash) f=$(mktemp 2>/dev/null) && if echo {rc} | base64 -d > \"$f\" 2>/dev/null; then export OSULZER_RC=\"$f\"; exec bash --rcfile \"$f\" -i; fi; rm -f \"$f\";; esac; exec \"${{SHELL:-/bin/sh}}\" -l'"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ssh_args(s: &Session) -> Vec<String> {
+        match s.launch(false, "") {
+            Ok(Launch::Terminal { args, .. }) => args,
+            _ => panic!("no terminal launch"),
+        }
+    }
+
+    #[test]
+    fn an_ssh_session_starts_the_shell_that_tells_its_folder_unless_it_has_a_command() {
+        let mut s = Session { host: "srv".into(), user: "u".into(), ..Default::default() };
+        let args = ssh_args(&s);
+        assert_eq!(&args[args.len() - 3..], &["u@srv".to_string(), "-t".into(), shell_setup()]);
+        s.show_dir = false;
+        assert_eq!(ssh_args(&s).last().map(String::as_str), Some("u@srv"));
+        s.show_dir = true;
+        s.command = "htop".into();
+        assert_eq!(ssh_args(&s).last().map(String::as_str), Some("htop"));
+    }
+
+    #[test]
+    fn the_shell_setup_survives_any_login_shell_and_carries_the_start_file() {
+        use base64::Engine as _;
+        let cmd = shell_setup();
+        // one single-quoted sh -c: nothing inside that a login shell (fish, csh) would read
+        assert!(cmd.starts_with("exec sh -c '") && cmd.ends_with('\''));
+        assert_eq!(cmd.matches('\'').count(), 2);
+        assert!(!cmd.contains('\\'));
+        let b64 = cmd.split("echo ").nth(1).and_then(|r| r.split(' ').next()).unwrap();
+        let rc = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        assert_eq!(String::from_utf8(rc).unwrap(), SHELL_RC);
+        assert!(SHELL_RC.contains(DIR_TITLE));
+    }
 
     #[test]
     fn quick_connect_reads_user_host_and_port() {
