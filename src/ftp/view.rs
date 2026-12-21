@@ -6,6 +6,7 @@ use crate::ftp::local::{self, exact_size, fmt_time, human_size};
 use crate::ftp::model::Site;
 use crate::ftp::remote::{self, Entry, LogKind};
 use crate::ftp::trail::Trail;
+use crate::ftp::tree;
 use crate::ftp::session::{lock, Cmd, ConnState, Direction, Globals, ItemState, Tab};
 use crate::i18n::{t, tf};
 use crate::theme;
@@ -55,6 +56,8 @@ pub struct ListView {
     cursor: Option<usize>,
     /// Widths of all columns but the last (that one takes the rest); set by dragging in the header.
     widths: Vec<f32>,
+    /// The rows drawn last: name ("..": the parent row) and where.
+    rows: Vec<(String, egui::Rect)>,
 }
 
 /// Time after the second single click before in-place renaming starts (a double-click is faster).
@@ -126,16 +129,19 @@ pub struct LocalSide {
     view: ListView,
     /// Back and forward through the folders shown here.
     trail: Trail<PathBuf>,
+    /// Counts the times the folder was read (the local tree takes the new content then).
+    reads: u64,
 }
 
 impl LocalSide {
     fn new(dir: PathBuf, hidden: bool) -> Self {
         let dir = local::normalize(&dir);
-        let mut s = LocalSide { dir, entries: vec![], error: None, view: ListView::default(), trail: Trail::default() };
+        let mut s = LocalSide { dir, entries: vec![], error: None, view: ListView::default(), trail: Trail::default(), reads: 0 };
         s.reload(hidden);
         s
     }
     fn reload(&mut self, hidden: bool) {
+        self.reads += 1;
         match local::list(&self.dir, hidden) {
             Ok(e) => {
                 self.entries = e;
@@ -187,6 +193,41 @@ pub enum FileEvent {
     TransfersDone,
 }
 
+/// The two places the server's folder tree shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreePlace {
+    /// Above the server list of the tab.
+    Tab,
+    /// Above the narrow server list of the sidebar.
+    Side,
+    /// Above the local list of the tab (this computer's folders).
+    Local,
+}
+
+impl TreePlace {
+    fn index(self) -> usize {
+        match self {
+            TreePlace::Tab => 0,
+            TreePlace::Side => 1,
+            TreePlace::Local => 2,
+        }
+    }
+    fn side(self) -> Side {
+        if self == TreePlace::Local { Side::Local } else { Side::Remote }
+    }
+}
+
+/// Where dragged entries are dropped.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DropTo {
+    /// A folder of the open folder, by name.
+    Dir(String),
+    /// The folder above the open one (the ".." row).
+    Parent,
+    /// A server folder by its full path (from the folder tree).
+    Path(String),
+}
+
 /// Interaction collected while drawing and applied afterwards.
 pub enum Act {
     Open(Side, Entry),
@@ -196,7 +237,7 @@ pub enum Act {
     Goto(Side, String),
     Transfer(Side, Vec<Entry>),
     /// Transfer into a sub-folder of the other side's open folder (dropped onto a folder).
-    TransferInto(Side, Vec<Entry>, Option<String>),
+    TransferInto(Side, Vec<Entry>, Option<DropTo>),
     /// Open in OSULZER Connect's editor.
     Edit(Side, Entry),
     /// Open with the desktop program.
@@ -217,6 +258,8 @@ pub enum Act {
     Menu(Side, Vec<Entry>, egui::Pos2),
     /// Entries picked up for dragging to the other list.
     DragStart(Side, Vec<Entry>),
+    /// Entries of a list dropped onto a folder of the same side: moved there.
+    MoveInto(Side, Vec<Entry>, DropTo),
     /// The list the person last clicked (gets the keyboard).
     Focus(Side),
     /// A click on the free space of a list: nothing marked any more.
@@ -275,7 +318,21 @@ pub struct FileTab {
     /// A step back or forward that was asked of the server: (forward, the folder it leads to).
     remote_step: Option<(bool, String)>,
     drag: Option<(Side, Vec<Entry>)>,
-    drop_dir: Option<(Side, String)>,
+    drop_dir: Option<(Side, DropTo)>,
+    /// Commands a demo tab would have sent (it has no server), and the folders it would have
+    /// transferred into.
+    demo_sent: Vec<Cmd>,
+    demo_transfers: Vec<(Side, String)>,
+    /// The tree rows drawn last: place, path, row, arrow; and the fold buttons (tab, sidebar).
+    tree_rows: Vec<(TreePlace, String, egui::Rect, egui::Rect)>,
+    tree_fold: [Option<egui::Rect>; 3],
+    /// The open folder each tree last scrolled to (it scrolls again when another one opens).
+    tree_scrolled: [String; 3],
+    /// Sub-folders of this computer's folders, for the local tree (read from the disk), and the
+    /// folder the local list showed when it was read.
+    local_tree: tree::TreeCache,
+    local_tree_dir: PathBuf,
+    local_tree_reads: u64,
     pane_rects: [egui::Rect; 2],
     /// The queue held something when last looked at, and `finished_ok` as it was when it last ran empty.
     was_pending: bool,
@@ -312,6 +369,16 @@ pub struct FileTab {
 }
 
 impl FileTab {
+    /// The server folder shown (empty before the first listing).
+    pub fn remote_dir(&self) -> &str {
+        &self.remote_dir
+    }
+
+    /// The local folder shown.
+    pub fn local_dir(&self) -> &std::path::Path {
+        &self.local.dir
+    }
+
     pub fn new(id: u64, site: Site, globals: Arc<Globals>, local_dir: PathBuf, save_setting: &str) -> FileTab {
         // an FTP login with a user but no password: ask first instead of trying an empty one
         let ask = site.protocol != crate::ftp::model::Protocol::Sftp && site.logon == crate::ftp::model::Logon::Normal && !site.user.is_empty() && site.password.is_empty();
@@ -406,6 +473,14 @@ impl FileTab {
             remote_step: None,
             drag: None,
             drop_dir: None,
+            demo_sent: vec![],
+            demo_transfers: vec![],
+            tree_rows: vec![],
+            tree_fold: [None, None, None],
+            tree_scrolled: [String::new(), String::new(), String::new()],
+            local_tree: tree::TreeCache::default(),
+            local_tree_dir: PathBuf::new(),
+            local_tree_reads: 0,
             pane_rects: [egui::Rect::NOTHING; 2],
             rail_rect: None,
             was_pending: false,
@@ -430,10 +505,20 @@ impl FileTab {
         }
     }
 
+    /// Sends a command to the tab's connection; a demo tab keeps it instead (it has no server).
+    fn send_cmd(&mut self, c: Cmd) {
+        if self.demo {
+            self.demo_sent.push(c);
+        } else {
+            self.tab.send(c);
+        }
+    }
+
     /// Shows a remote folder (the agent tab after a request): listed anew.
+
     pub fn show_remote(&mut self, dir: &str) {
         if !self.demo {
-            self.tab.send(Cmd::List(dir.to_string()));
+            self.send_cmd(Cmd::List(dir.to_string()));
         }
     }
 
@@ -458,6 +543,15 @@ impl FileTab {
             s.remote_entries = Some(vec![d("assets", 3 * day), d("css", 12 * day), d("uploads", 7200), f(".htaccess", 412, 200 * day), f("index.html", 17_950, 6 * day), f("about.html", 9_871, 6 * day), f("wp-config.php", 3_120, 30 * day)]);
             s.remote_version = 1;
             s.log(LogKind::Status, t("ftp.sess.connected"));
+        }
+        {
+            let mut s = lock(&ft.tab.shared);
+            let entries = s.remote_entries.clone().unwrap_or_default();
+            let dir = |n: &str| Entry { name: n.into(), is_dir: true, ..Default::default() };
+            s.tree.fill("/", &[dir("etc"), dir("home"), dir("srv"), dir("var")]);
+            s.tree.fill("/var", &[dir("backups"), dir("log"), dir("www")]);
+            s.tree.fill("/var/www", &[dir("html"), dir("staging")]);
+            s.tree.fill("/var/www/html", &entries);
         }
         ft.sync_remote();
         ft.remote_view.selected.insert("index.html".into());
@@ -636,9 +730,9 @@ impl FileTab {
         };
         // the shown folder (or one above it) was deleted: go to what is left
         if let Some(d) = deleted.iter().find(|d| self.remote_dir == **d || self.remote_dir.starts_with(&format!("{}/", d.trim_end_matches('/')))) {
-            self.tab.send(Cmd::List(remote::parent(d)));
+            self.send_cmd(Cmd::List(remote::parent(d)));
         } else if remote_changed.iter().any(|d| *d == self.remote_dir) {
-            self.tab.send(Cmd::List(self.remote_dir.clone()));
+            self.send_cmd(Cmd::List(self.remote_dir.clone()));
         }
         // many small files finish many times a second: the folder is read again twice a second at most
         let asked = local_changed.iter().any(|d| *d == self.local.dir);
@@ -803,10 +897,13 @@ impl FileTab {
         });
         ui.add(egui::TextEdit::singleline(&mut self.remote_view.filter).hint_text(t("ftp.view.filter")).desired_width(f32::INFINITY));
         self.state_lines(ui, &state, &mut acts);
+        self.tree_ui(ui, TreePlace::Side, &mut acts);
         // the status line may take two lines in the narrow sidebar
         let avail = (ui.available_height() - 44.0).max(40.0);
         let parent_row = self.remote_dir != "/" && !self.remote_dir.is_empty();
-        let mut drop: Option<String> = None;
+        let mut drop: Option<DropTo> = None;
+        let (drag_from, dragged) = self.drag_names();
+        let connected = state == ConnState::Connected;
         // its own rename, typing and scrolling; the rest is the tab's list state
         let mut v = std::mem::take(&mut self.side_view);
         v.sort = self.remote_view.sort;
@@ -815,7 +912,7 @@ impl FileTab {
         v.cursor = self.remote_view.cursor;
         v.filter = std::mem::take(&mut self.remote_view.filter);
         let table = ui.allocate_ui(Vec2::new(ui.available_width(), avail), |ui| {
-            let lt = ListTarget { drag_from: None, focused, drop_dir: &mut drop, compact: true };
+            let lt = ListTarget { drag_from, focused, drop_dir: &mut drop, dragged: &dragged, can_drag: connected, compact: true };
             file_table(ui, ("ftp_side_table", self.id), &self.remote_entries, &mut v, Side::Remote, parent_row, false, &mut acts, lt);
         });
         free_space_menu(ui, table.response.rect, Side::Remote, &mut acts);
@@ -826,11 +923,14 @@ impl FileTab {
         self.remote_view.filter = std::mem::take(&mut v.filter);
         self.side_view = v;
         status_line(ui, &self.remote_entries, &self.remote_view.selected);
-        // a drag never starts in the narrow list
-        acts.retain(|a| !matches!(a, Act::DragStart(..)));
+        if let Some(d) = drop {
+            self.drop_dir = Some((Side::Remote, d));
+        }
         let menu = acts.iter().any(|a| matches!(a, Act::Menu(..)));
         if alone {
             let ctx = ui.ctx().clone();
+            // the tab's own view is not drawn: a drag from this list ends here
+            self.drag_ui(&ctx, &mut acts);
             self.windows(&ctx, &mut acts);
         }
         self.apply(acts);
@@ -854,6 +954,233 @@ impl FileTab {
     }
 
     /// The connection state above the server list (connecting, failed, a running job).
+    /// The server's folder tree above a list: a header with the fold button, the folders, and a
+    /// line below to drag its height. A click opens a folder, the arrow unfolds it (reading its
+    /// sub-folders when not known yet); while dragging, a folder under the pointer is the target.
+    fn tree_ui(&mut self, ui: &mut egui::Ui, place: TreePlace, acts: &mut Vec<Act>) {
+        let k = place.index();
+        let side = place.side();
+        self.tree_rows.retain(|(pl, ..)| *pl != place);
+        self.tree_fold[k] = None;
+        if side == Side::Remote && self.remote_dir.is_empty() {
+            return;
+        }
+        let p = theme::pal();
+        let lay = self.globals.favs().tree;
+        let (h, folded) = match place {
+            TreePlace::Tab => (lay.tab_h, lay.tab_folded),
+            TreePlace::Side => (lay.side_h, lay.side_folded),
+            TreePlace::Local => (lay.local_h, lay.local_folded),
+        };
+        // the header: a triangle and the title, the whole line folds and unfolds
+        let (head, fold) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::click());
+        if fold.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let c = if fold.hovered() { p.text } else { p.weak };
+        tree_triangle(ui.painter(), egui::pos2(head.left() + 9.0, head.center().y), !folded, c);
+        ui.painter().text(egui::pos2(head.left() + 20.0, head.center().y), egui::Align2::LEFT_CENTER, t("ftp.tree.title"), egui::FontId::proportional(12.0), c);
+        let fold = fold.on_hover_text(t(if folded { "ftp.tree.unfold" } else { "ftp.tree.fold" }));
+        self.tree_fold[k] = Some(fold.rect);
+        if fold.clicked() {
+            self.globals.edit_favs(|f| match place {
+                TreePlace::Tab => f.tree.tab_folded = !folded,
+                TreePlace::Side => f.tree.side_folded = !folded,
+                TreePlace::Local => f.tree.local_folded = !folded,
+            });
+        }
+        if folded {
+            return;
+        }
+        const ROW: f32 = 20.0;
+        // the list below keeps most of the room
+        let max_h = (ui.available_height() * 0.4).max(2.0 * ROW);
+        let h = h.clamp(2.0 * ROW, max_h);
+        let (drag_from, dragged) = self.drag_names();
+        let hidden = self.hidden();
+        let (sources, rows, busy): (Vec<String>, Vec<tree::TreeRow>, Vec<String>) = if side == Side::Remote {
+            let s = lock(&self.tab.shared);
+            let sources = if drag_from == Some(Side::Remote) { dragged.iter().map(|n| remote::join(&self.remote_dir, n)).collect() } else { vec![] };
+            (sources, tree::rows(&s.tree, &self.remote_dir, hidden), s.busy_remote_paths())
+        } else {
+            self.load_local_tree();
+            let sources = if drag_from == Some(Side::Local) { dragged.iter().map(|n| local::tree_path(&local::child(&self.local.dir, n))).collect() } else { vec![] };
+            let mut rows = tree::rows(&self.local_tree, &local::tree_path(&self.local.dir), hidden);
+            // on Windows the drives hang below an invisible root
+            if cfg!(windows) {
+                rows.retain(|r| r.depth > 0);
+                for r in rows.iter_mut() {
+                    r.depth -= 1;
+                }
+            }
+            (sources, rows, vec![])
+        };
+        let cache_empty = |this: &Self, path: &str| -> bool {
+            if side == Side::Remote {
+                lock(&this.tab.shared).tree.node(path).and_then(|n| n.dirs.as_ref()).is_some_and(|d| d.is_empty())
+            } else {
+                this.local_tree.node(path).and_then(|n| n.dirs.as_ref()).is_some_and(|d| d.is_empty())
+            }
+        };
+        let pointer = ui.ctx().pointer_latest_pos();
+        let mut toggle: Option<(String, bool)> = None;
+        let mut goto: Option<String> = None;
+        let mut target: Option<String> = None;
+        let mut drawn = vec![];
+        // the folder its list shows: the tree jumps to it when another one opens
+        let current = if side == Side::Local { local::tree_path(&self.local.dir) } else { self.remote_dir.clone() };
+        let scroll = self.tree_scrolled[k] != current;
+        let mut scrolled = false;
+        egui::ScrollArea::vertical().id_salt(("ftp_tree", self.id, k)).max_height(h).min_scrolled_height(h).auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for row in &rows {
+                let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click());
+                let x = rect.left() + 4.0 + row.depth as f32 * 12.0;
+                let arrow = egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(14.0, ROW));
+                let known_empty = cache_empty(self, &row.path);
+                let under = pointer.is_some_and(|q| rect.contains(q) && ui.clip_rect().contains(q));
+                let ok = match drag_from {
+                    Some(f) if f == side => tree::move_target_ok(&sources, &row.path) && !tree::target_in_use(&row.path, &busy),
+                    Some(_) => true,
+                    None => false,
+                };
+                if under && ok {
+                    target = Some(row.path.clone());
+                    ui.painter().rect_filled(rect, 3.0, p.accent.gamma_multiply(0.30));
+                    ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+                } else if row.current {
+                    ui.painter().rect_filled(rect, 3.0, p.accent_soft);
+                } else if r.hovered() {
+                    ui.painter().rect_filled(rect, 3.0, theme::tint(p.card, p.text, 0.09));
+                }
+                let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                if !known_empty || row.open {
+                    tree_triangle(&painter, arrow.center(), row.open, p.weak);
+                }
+                let icon = egui::Rect::from_min_size(egui::pos2(arrow.right() + 2.0, rect.center().y - 6.0), Vec2::new(14.0, 11.0));
+                painter.rect_filled(icon, 1.5, C_DIR);
+                let mut name = row.name.clone();
+                if row.loading {
+                    name.push_str("  …");
+                }
+                let color = if row.error.is_some() { p.danger } else { p.text };
+                painter.text(egui::pos2(icon.right() + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.5), color);
+                let r = match &row.error {
+                    Some(e) => r.on_hover_text(e),
+                    None => r,
+                };
+                if r.clicked() {
+                    if r.interact_pointer_pos().is_some_and(|q| q.x <= arrow.right()) {
+                        toggle = Some((row.path.clone(), !row.open));
+                    } else {
+                        goto = Some(row.path.clone());
+                    }
+                }
+                // (the first frames only measure: their rects are not real yet)
+                if row.current && scroll && rect.is_finite() {
+                    r.scroll_to_me_animation(Some(Align::Center), egui::style::ScrollAnimation::none());
+                    scrolled = true;
+                }
+                // only rows the person can see count as drawn
+                if ui.clip_rect().contains_rect(rect) {
+                    drawn.push((place, row.path.clone(), rect, arrow));
+                }
+            }
+        });
+        self.tree_rows.extend(drawn);
+        if scrolled {
+            self.tree_scrolled[k] = current;
+        }
+        // the line below: drag to change the height
+        let (line, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::drag());
+        if r.dragged() {
+            let nh = (h + r.drag_delta().y).clamp(2.0 * ROW, max_h).round();
+            self.globals.edit_favs(|f| match place {
+                TreePlace::Tab => f.tree.tab_h = nh,
+                TreePlace::Side => f.tree.side_h = nh,
+                TreePlace::Local => f.tree.local_h = nh,
+            });
+        }
+        let hot = r.hovered() || r.dragged();
+        if hot {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        ui.painter().hline(line.x_range(), line.center().y, egui::Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { p.accent } else { p.border }));
+        // a path of the tree as the list of `side` takes it
+        let shown = |path: &str| if side == Side::Local { local::from_tree_path(path).display().to_string() } else { path.to_string() };
+        if let (Some((path, open)), Side::Local) = (&toggle, side) {
+            // read from the disk when drawn next
+            if *open {
+                self.local_tree.expanded.insert(path.clone());
+            } else {
+                self.local_tree.expanded.remove(path);
+            }
+        } else if let Some((path, open)) = toggle {
+            let mut s = lock(&self.tab.shared);
+            if open {
+                s.tree.expanded.insert(path.clone());
+                // (a folder still "loading" is asked again: its answer may never come)
+                let known = s.tree.node(&path).is_some_and(|n| n.dirs.is_some());
+                if !known {
+                    s.tree.set_loading(&path);
+                    drop(s);
+                    self.send_cmd(Cmd::ListDirs(path));
+                }
+            } else {
+                s.tree.expanded.remove(&path);
+            }
+        }
+        if let Some(path) = goto {
+            acts.push(Act::Goto(side, shown(&path)));
+        }
+        if let Some(path) = target {
+            self.drop_dir = Some((side, DropTo::Path(shown(&path))));
+        }
+    }
+
+    /// Reads from the disk what the local tree shows open but does not know yet: the drives, the
+    /// chain to the open folder and the unfolded folders (each once, until the list is refreshed
+    /// or opens another folder).
+    fn load_local_tree(&mut self) {
+        // the open folder is read by the list anyway (also after a new folder, a rename or a
+        // deletion here): its folders come from there, and folders gone from it are forgotten
+        if self.local_tree_dir != self.local.dir || self.local_tree_reads != self.local.reads {
+            self.local_tree_dir = self.local.dir.clone();
+            self.local_tree_reads = self.local.reads;
+            if self.local.error.is_none() && !self.local.dir.as_os_str().is_empty() {
+                let here = local::tree_path(&self.local.dir);
+                let before = self.local_tree.node(&here).and_then(|n| n.dirs.clone()).unwrap_or_default();
+                self.local_tree.fill(&here, &self.local.entries);
+                let now = self.local_tree.node(&here).and_then(|n| n.dirs.clone()).unwrap_or_default();
+                for gone in before.iter().filter(|d| !now.contains(d)) {
+                    self.local_tree.forget(&format!("{here}/{gone}"));
+                }
+            }
+        }
+        if self.local_tree.node("/").is_none() && cfg!(windows) {
+            self.local_tree.fill("/", &local::tree_roots());
+        }
+        let current = local::tree_path(&self.local.dir);
+        let hidden = self.hidden();
+        // a few rounds: a folder read may show further open folders below it
+        for _ in 0..64 {
+            let missing: Vec<String> = tree::rows(&self.local_tree, &current, hidden)
+                .into_iter()
+                .filter(|r| r.open && self.local_tree.node(&r.path).is_none_or(|n| n.dirs.is_none() && n.error.is_none()))
+                .map(|r| r.path)
+                .collect();
+            if missing.is_empty() {
+                break;
+            }
+            for path in missing {
+                match local::subdirs(&local::from_tree_path(&path)) {
+                    Ok(e) => self.local_tree.fill(&path, &e),
+                    Err(e) => self.local_tree.set_error(&path, e),
+                }
+            }
+        }
+    }
+
     fn state_lines(&self, ui: &mut egui::Ui, state: &ConnState, acts: &mut Vec<Act>) {
         let p = theme::pal();
         match state {
@@ -931,7 +1258,7 @@ impl FileTab {
                     lock(&self.tab.shared).session_trust.retain(|(k, _)| *k != r.key);
                     self.hostkey_refused = None;
                     if !self.demo {
-                        self.tab.send(Cmd::Connect);
+                        self.send_cmd(Cmd::Connect);
                     }
                 }
                 None => {}
@@ -1065,11 +1392,19 @@ impl FileTab {
         }
     }
 
+    /// Where the running drag started and the names it carries.
+    fn drag_names(&self) -> (Option<Side>, Vec<String>) {
+        match &self.drag {
+            Some((s, items)) => (Some(*s), items.iter().map(|e| e.name.clone()).collect()),
+            None => (None, vec![]),
+        }
+    }
+
     fn local_pane(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         self.pane_rects[0] = ui.max_rect();
-        let drag_from = self.drag.as_ref().map(|(s, _)| *s);
+        let (drag_from, dragged) = self.drag_names();
         let focused = self.focus == Side::Local && !self.keys_in_sidebar;
-        let mut drop: Option<String> = None;
+        let mut drop: Option<DropTo> = None;
         let favs = self.globals.favs();
         // in a narrow list the rail would leave no room for the names
         let rail_on = !favs.rail_hidden && ui.available_width() >= RAIL_MIN_PANE;
@@ -1078,6 +1413,8 @@ impl FileTab {
         if let Some(e) = &l.error {
             ui.colored_label(theme::pal().danger, e);
         }
+        self.tree_ui(ui, TreePlace::Local, acts);
+        let l = &mut self.local;
         let parent_row = !l.dir.as_os_str().is_empty();
         let avail = (ui.available_height() - 22.0).max(40.0);
         let dropping = drag_from == Some(Side::Local) && self.drag.as_ref().is_some_and(|(_, items)| items.iter().any(|e| e.is_dir));
@@ -1097,7 +1434,7 @@ impl FileTab {
                 ui.separator();
             }
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), avail), egui::Layout::top_down(egui::Align::Min), |ui| {
-                let lt = ListTarget { drag_from, focused, drop_dir: &mut drop, compact: false };
+                let lt = ListTarget { drag_from, focused, drop_dir: &mut drop, dragged: &dragged, can_drag: true, compact: false };
                 file_table(ui, ("ftp_local_table", self.id), &l.entries, &mut l.view, Side::Local, parent_row, true, acts, lt);
             })
             .response
@@ -1113,19 +1450,20 @@ impl FileTab {
 
     fn remote_pane(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         self.pane_rects[1] = ui.max_rect();
-        let drag_from = self.drag.as_ref().map(|(s, _)| *s);
+        let (drag_from, dragged) = self.drag_names();
         let focused = self.focus == Side::Remote && !self.keys_in_sidebar;
-        let mut drop: Option<String> = None;
+        let mut drop: Option<DropTo> = None;
         let state = lock(&self.tab.shared).state();
         let hist = self.history.clone();
         path_row(ui, &format!("🌐 {}", t("ftp.view.server")), &mut self.remote_view, Side::Remote, acts, Some(&hist), None);
         let p = theme::pal();
         self.state_lines(ui, &state, acts);
+        self.tree_ui(ui, TreePlace::Tab, acts);
         let avail = (ui.available_height() - 22.0).max(40.0);
         let parent_row = self.remote_dir != "/" && !self.remote_dir.is_empty();
         let rect = ui.available_rect_before_wrap();
         let table = ui.allocate_ui(Vec2::new(ui.available_width(), avail), |ui| {
-            let lt = ListTarget { drag_from, focused, drop_dir: &mut drop, compact: false };
+            let lt = ListTarget { drag_from, focused, drop_dir: &mut drop, dragged: &dragged, can_drag: state == ConnState::Connected, compact: false };
             file_table(ui, ("ftp_remote_table", self.id), &self.remote_entries, &mut self.remote_view, Side::Remote, parent_row, state == ConnState::Connected, acts, lt);
         });
         free_space_menu(ui, table.response.rect, Side::Remote, acts);
@@ -1217,6 +1555,86 @@ impl FileTab {
 
     /// While dragging entries between the lists: a label at the pointer, the target list and
     /// folder highlighted, and on release the transfer into the target.
+    /// The folder a drop onto `to` in the list of `side` leads to, as shown to the person.
+    fn move_target_name(&self, side: Side, to: &DropTo) -> String {
+        match side {
+            Side::Remote => self.remote_move_target(to),
+            Side::Local => self.local_move_target(to).map(|p| p.display().to_string()).unwrap_or_default(),
+        }
+    }
+
+    fn remote_move_target(&self, to: &DropTo) -> String {
+        match to {
+            DropTo::Dir(n) => remote::join(&self.remote_dir, n),
+            DropTo::Parent => remote::parent(&self.remote_dir),
+            DropTo::Path(p) => p.clone(),
+        }
+    }
+
+    fn local_move_target(&self, to: &DropTo) -> Option<PathBuf> {
+        match to {
+            DropTo::Dir(n) => Some(local::child(&self.local.dir, n)),
+            DropTo::Parent => self.local.dir.parent().map(|p| p.to_path_buf()),
+            DropTo::Path(p) => Some(PathBuf::from(p)),
+        }
+    }
+
+    /// Why entries of the list of `side` cannot move to `to` (Err: the reason to show).
+    fn move_check(&self, side: Side, items: &[Entry], to: &DropTo) -> Result<(), String> {
+        let s = lock(&self.tab.shared);
+        match side {
+            Side::Remote => {
+                let from: Vec<String> = items.iter().map(|e| remote::join(&self.remote_dir, &e.name)).collect();
+                let target = self.remote_move_target(to);
+                if !tree::move_target_ok(&from, &target) {
+                    return Err(t("ftp.view.move_nowhere").into());
+                }
+                let busy = s.busy_remote_paths();
+                if from.iter().any(|f| tree::in_use(f, &busy)) || tree::target_in_use(&target, &busy) {
+                    return Err(t("ftp.view.move_busy").into());
+                }
+            }
+            Side::Local => {
+                let Some(target) = self.local_move_target(to) else { return Err(t("ftp.view.move_nowhere").into()) };
+                let from: Vec<PathBuf> = items.iter().map(|e| local::child(&self.local.dir, &e.name)).collect();
+                if target == self.local.dir || from.iter().any(|f| target.starts_with(f)) {
+                    return Err(t("ftp.view.move_nowhere").into());
+                }
+                if s.queue.iter().any(|q| from.iter().any(|f| q.local.starts_with(f))) {
+                    return Err(t("ftp.view.move_busy").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves entries of a list into another folder of the same side.
+    fn move_into(&mut self, side: Side, items: Vec<Entry>, to: DropTo) {
+        if let Err(e) = self.move_check(side, &items, &to) {
+            self.events.push(FileEvent::Error(e));
+            return;
+        }
+        match side {
+            Side::Remote => {
+                let from = items.iter().map(|e| remote::join(&self.remote_dir, &e.name)).collect();
+                let to_dir = self.remote_move_target(&to);
+                self.send_cmd(Cmd::Move { from, to_dir });
+            }
+            Side::Local => {
+                let Some(target) = self.local_move_target(&to) else { return };
+                let names: Vec<String> = items.iter().map(|e| e.name.clone()).collect();
+                let failed: Vec<String> = local::move_into(&self.local.dir, &names, &target).into_iter().filter_map(|(n, r)| r.err().map(|e| format!("{n}: {e}"))).collect();
+                if !failed.is_empty() {
+                    self.events.push(FileEvent::Error(failed.join("\n")));
+                }
+                let hidden = self.hidden();
+                // the drives stay: asking for them again can hang on a network drive
+                self.local_tree.clear_except("/");
+                self.local.reload(hidden);
+            }
+        }
+    }
+
     fn drag_ui(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let Some((from, items)) = self.drag.clone() else { return };
         let (released, esc, pos) = ctx.input(|i| (i.pointer.any_released(), i.key_pressed(egui::Key::Escape), i.pointer.latest_pos()));
@@ -1243,10 +1661,32 @@ impl FileTab {
             ctx.request_repaint();
             return;
         }
+        // over a folder of the same side: the entries move there
+        if let Some(to) = self.drop_dir.clone().filter(|(s, _)| *s == from).map(|(_, d)| d) {
+            self.drop_dir = None;
+            if released {
+                self.drag = None;
+                acts.push(Act::MoveInto(from, items, to));
+                return;
+            }
+            let check = self.move_check(from, &items, &to);
+            ctx.set_cursor_icon(if check.is_ok() { egui::CursorIcon::Move } else { egui::CursorIcon::NotAllowed });
+            let what = drag_what(&items);
+            let text = match check {
+                Ok(()) => format!("➜  {}", tf("ftp.ui.drag.move_into", &[("what", &what), ("dir", &self.move_target_name(from, &to))])),
+                Err(e) => format!("⛔  {what}: {e}"),
+            };
+            if let Some(p) = pos {
+                drag_label(ctx, p, &text, true);
+            }
+            ctx.request_repaint();
+            return;
+        }
         let target_side = if from == Side::Local { Side::Remote } else { Side::Local };
         let target_rect = self.pane_rects[if target_side == Side::Local { 0 } else { 1 }];
-        let over = pos.is_some_and(|p| target_rect.contains(p));
-        let into = self.drop_dir.take().filter(|(s, _)| *s == target_side).map(|(_, n)| n);
+        let into = self.drop_dir.take().filter(|(s, _)| *s == target_side).map(|(_, d)| d);
+        // a folder of the tree (in the sidebar too) is a target wherever it is
+        let over = pos.is_some_and(|p| target_rect.contains(p)) || matches!(into, Some(DropTo::Path(_)));
         if released {
             self.drag = None;
             if over {
@@ -1261,18 +1701,14 @@ impl FileTab {
             painter.rect_stroke(target_rect.shrink(2.0), 8.0, egui::Stroke::new(2.5, accent), egui::StrokeKind::Inside);
         }
         let Some(p) = pos else { return };
-        let what = if items.len() == 1 {
-            items[0].name.clone()
-        } else {
-            let dirs = items.iter().filter(|e| e.is_dir).count();
-            match (items.len() - dirs, dirs) {
-                (f, 0) => tf("ftp.ui.drag.files", &[("files", &f)]),
-                (0, d) => tf("ftp.ui.drag.dirs", &[("dirs", &d)]),
-                (f, d) => tf("ftp.ui.drag.files_dirs", &[("files", &f), ("dirs", &d)]),
-            }
-        };
+        let what = drag_what(&items);
         let up = from == Side::Local;
         let arrow = if up { "⬆" } else { "⬇" };
+        let into = into.map(|d| match d {
+            DropTo::Dir(n) => n,
+            DropTo::Path(p) => p,
+            DropTo::Parent => "..".into(),
+        });
         let action = match (&into, up) {
             (Some(d), true) => tf("ftp.ui.drag.upload_into", &[("what", &what), ("dir", d)]),
             (Some(d), false) => tf("ftp.ui.drag.download_into", &[("what", &what), ("dir", d)]),
@@ -1280,21 +1716,7 @@ impl FileTab {
             (None, false) => tf("ftp.ui.drag.download_to", &[("what", &what), ("dir", &self.local.dir.display())]),
         };
         let text = if over { format!("{arrow}  {action}") } else { format!("{arrow}  {what}") };
-        let text = if text.chars().count() > 120 { format!("{}…", text.chars().take(119).collect::<String>()) } else { text };
-        let screen = ctx.content_rect();
-        let right_half = p.x > screen.center().x;
-        let (at, pivot) = if right_half { (p + Vec2::new(-16.0, 14.0), egui::Align2::RIGHT_TOP) } else { (p + Vec2::new(16.0, 14.0), egui::Align2::LEFT_TOP) };
-        egui::Area::new(egui::Id::new("ftp_drag_label")).order(egui::Order::Tooltip).pivot(pivot).fixed_pos(at).interactable(false).constrain(true).show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(if over { accent } else { ui.visuals().window_fill })
-                .corner_radius(6)
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .shadow(ui.visuals().popup_shadow)
-                .show(ui, |ui| {
-                    let c = if over { Color32::WHITE } else { ui.visuals().text_color() };
-                    ui.add(egui::Label::new(RichText::new(text).strong().color(c)).extend());
-                });
-        });
+        drag_label(ctx, p, &text, over);
         ctx.request_repaint();
     }
 
@@ -1307,13 +1729,13 @@ impl FileTab {
                     let up = local::up(&self.local.dir);
                     self.local.cd(up, hidden);
                 }
-                Act::Up(Side::Remote) => self.tab.send(Cmd::List(remote::parent(&self.remote_dir))),
+                Act::Up(Side::Remote) => self.send_cmd(Cmd::List(remote::parent(&self.remote_dir))),
                 Act::Step(Side::Local, forward) => self.local.step(forward, hidden),
                 Act::Step(Side::Remote, forward) => {
                     // the history moves when the server shows the folder (sync_remote)
                     if let Some(dir) = self.remote_trail.next(forward).cloned() {
                         self.remote_step = Some((forward, dir.clone()));
-                        self.tab.send(Cmd::List(dir));
+                        self.send_cmd(Cmd::List(dir));
                     }
                 }
                 Act::Goto(Side::Local, p) => self.local.cd(PathBuf::from(p.trim()), hidden),
@@ -1338,7 +1760,7 @@ impl FileTab {
                 Act::Goto(Side::Remote, p) => {
                     let p = p.trim();
                     let p = if p.starts_with('/') { p.to_string() } else { remote::join(&self.remote_dir, p) };
-                    self.tab.send(Cmd::List(p));
+                    self.send_cmd(Cmd::List(p));
                 }
                 Act::Open(side, e) => {
                     if e.is_dir {
@@ -1347,7 +1769,7 @@ impl FileTab {
                                 let p = local::child(&self.local.dir, &e.name);
                                 self.local.cd(p, hidden);
                             }
-                            Side::Remote => self.tab.send(Cmd::List(remote::join(&self.remote_dir, &e.name))),
+                            Side::Remote => self.send_cmd(Cmd::List(remote::join(&self.remote_dir, &e.name))),
                         }
                     } else {
                         self.transfer_into(side, vec![e], None);
@@ -1355,6 +1777,7 @@ impl FileTab {
                 }
                 Act::Transfer(side, items) => self.transfer_into(side, items, None),
                 Act::TransferInto(side, items, sub) => self.transfer_into(side, items, sub),
+                Act::MoveInto(side, items, to) => self.move_into(side, items, to),
                 Act::DragStart(side, items) => {
                     if !items.is_empty() {
                         self.drag = Some((side, items));
@@ -1402,10 +1825,15 @@ impl FileTab {
                     let paths = items.iter().map(|e| remote::join(&self.remote_dir, &e.name)).collect();
                     self.dialog = Some(Dialog::Chmod { paths, mode });
                 }
-                Act::Refresh(Side::Local) => self.local.reload(hidden),
+                Act::Refresh(Side::Local) => {
+                    // the drives stay: asking for them again can hang on a network drive
+                    self.local_tree.clear_except("/");
+                    self.local.reload(hidden);
+                }
                 Act::Refresh(Side::Remote) => {
                     if !self.demo {
-                        self.tab.send(Cmd::List(self.remote_dir.clone()));
+                        lock(&self.tab.shared).tree.clear();
+                        self.send_cmd(Cmd::List(self.remote_dir.clone()));
                     }
                 }
                 Act::CopyPaths(side, items) => {
@@ -1421,10 +1849,10 @@ impl FileTab {
                 Act::Reconnect => {
                     if !self.demo {
                         lock(&self.tab.shared).auth_failed = false;
-                        self.tab.send(Cmd::Connect);
+                        self.send_cmd(Cmd::Connect);
                     }
                 }
-                Act::Disconnect => self.tab.send(Cmd::Disconnect),
+                Act::Disconnect => self.send_cmd(Cmd::Disconnect),
             }
         }
     }
@@ -1464,8 +1892,8 @@ impl FileTab {
 
     /// Upload (from Local) or download (from Remote) `items`; `sub` is a folder inside the other
     /// side's open folder to put them in.
-    fn transfer_into(&mut self, side: Side, items: Vec<Entry>, sub: Option<String>) {
-        if self.demo || items.is_empty() {
+    fn transfer_into(&mut self, side: Side, items: Vec<Entry>, to: Option<DropTo>) {
+        if items.is_empty() {
             return;
         }
         match side {
@@ -1475,10 +1903,14 @@ impl FileTab {
                     return;
                 }
                 let paths: Vec<PathBuf> = items.iter().map(|e| local::child(&self.local.dir, &e.name)).collect();
-                let target = match &sub {
-                    Some(d) => remote::join(&self.remote_dir, d),
+                let target = match &to {
+                    Some(d) => self.remote_move_target(d),
                     None => self.remote_dir.clone(),
                 };
+                if self.demo {
+                    self.demo_transfers.push((side, target));
+                    return;
+                }
                 let q = crate::ftp::session::upload_items(&self.tab, &paths, &target);
                 self.tab.add(q);
             }
@@ -1488,11 +1920,15 @@ impl FileTab {
                     return;
                 }
                 let list = items.iter().map(|e| (remote::join(&self.remote_dir, &e.name), e.is_dir, e.size)).collect();
-                let local_dir = match &sub {
-                    Some(d) => local::child(&self.local.dir, d),
+                let local_dir = match &to {
+                    Some(d) => self.local_move_target(d).unwrap_or_else(|| self.local.dir.clone()),
                     None => self.local.dir.clone(),
                 };
-                self.tab.send(Cmd::Download { items: list, local_dir, open_after: false });
+                if self.demo {
+                    self.demo_transfers.push((side, local_dir.display().to_string()));
+                    return;
+                }
+                self.send_cmd(Cmd::Download { items: list, local_dir, open_after: false });
             }
         }
     }
@@ -1516,7 +1952,7 @@ impl FileTab {
                     }
                     Side::Remote => {
                         let p = if name.starts_with('/') { name } else { remote::join(&self.remote_dir, &name) };
-                        self.tab.send(Cmd::Mkdir(p));
+                        self.send_cmd(Cmd::Mkdir(p));
                     }
                 }
             }
@@ -1563,7 +1999,7 @@ impl FileTab {
                     }
                     Side::Remote => {
                         let to = if new.starts_with('/') { new } else { remote::join(&self.remote_dir, &new) };
-                        self.tab.send(Cmd::Rename(remote::join(&self.remote_dir, &old), to));
+                        self.send_cmd(Cmd::Rename(remote::join(&self.remote_dir, &old), to));
                     }
                 }
             }
@@ -1590,7 +2026,7 @@ impl FileTab {
             },
             Dialog::Chmod { paths, mode } => {
                 if let Some(m) = super::dialogs::chmod_bits(&mode) {
-                    self.tab.send(Cmd::Chmod(paths, m));
+                    self.send_cmd(Cmd::Chmod(paths, m));
                 }
             }
             Dialog::Info(..) => {}
@@ -1942,14 +2378,61 @@ pub fn file_icon(ui: &mut egui::Ui, is_dir: bool) {
     }
 }
 
+/// The small triangle of a folder in the tree: pointing down when open, right when closed.
+fn tree_triangle(painter: &egui::Painter, c: egui::Pos2, open: bool, color: Color32) {
+    let pts = if open {
+        vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(4.0, -2.0), c + Vec2::new(0.0, 3.0)]
+    } else {
+        vec![c + Vec2::new(-2.0, -4.0), c + Vec2::new(3.0, 0.0), c + Vec2::new(-2.0, 4.0)]
+    };
+    painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+}
+
+/// What is dragged, in a few words: the name, or how many files and folders.
+fn drag_what(items: &[Entry]) -> String {
+    if items.len() == 1 {
+        return items[0].name.clone();
+    }
+    let dirs = items.iter().filter(|e| e.is_dir).count();
+    match (items.len() - dirs, dirs) {
+        (f, 0) => tf("ftp.ui.drag.files", &[("files", &f)]),
+        (0, d) => tf("ftp.ui.drag.dirs", &[("dirs", &d)]),
+        (f, d) => tf("ftp.ui.drag.files_dirs", &[("files", &f), ("dirs", &d)]),
+    }
+}
+
+/// The label next to the pointer while dragging; `hot`: over a target (accent colours).
+fn drag_label(ctx: &egui::Context, p: egui::Pos2, text: &str, hot: bool) {
+    let text = if text.chars().count() > 120 { format!("{}…", text.chars().take(119).collect::<String>()) } else { text.to_string() };
+    let accent = theme::pal().accent;
+    let screen = ctx.content_rect();
+    let right_half = p.x > screen.center().x;
+    let (at, pivot) = if right_half { (p + Vec2::new(-16.0, 14.0), egui::Align2::RIGHT_TOP) } else { (p + Vec2::new(16.0, 14.0), egui::Align2::LEFT_TOP) };
+    egui::Area::new(egui::Id::new("ftp_drag_label")).order(egui::Order::Tooltip).pivot(pivot).fixed_pos(at).interactable(false).constrain(true).show(ctx, |ui| {
+        egui::Frame::new()
+            .fill(if hot { accent } else { ui.visuals().window_fill })
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .shadow(ui.visuals().popup_shadow)
+            .show(ui, |ui| {
+                let c = if hot { Color32::WHITE } else { ui.visuals().text_color() };
+                ui.add(egui::Label::new(RichText::new(text).strong().color(c)).extend());
+            });
+    });
+}
+
 /// Drag-and-drop and keyboard context of one file list.
 struct ListTarget<'a> {
     /// A drag is running, started in this side's list.
     drag_from: Option<Side>,
     /// This list has the keyboard (it was clicked last).
     focused: bool,
-    /// Set to the folder under the pointer when a drag from the other list hovers it.
-    drop_dir: &'a mut Option<String>,
+    /// Set to the folder under the pointer when a drag hovers it.
+    drop_dir: &'a mut Option<DropTo>,
+    /// Names of the entries being dragged (when the drag started in this list).
+    dragged: &'a [String],
+    /// A drag may start here (moving), even where transferring is not offered.
+    can_drag: bool,
     /// The narrow list in the sidebar: name and size only.
     compact: bool,
 }
@@ -1966,8 +2449,10 @@ fn file_table(ui: &mut egui::Ui, id: (&str, u64), entries: &[Entry], view: &mut 
     ui.visuals_mut().faint_bg_color = theme::tint(p.card, p.text, if theme::is_dark() { 0.045 } else { 0.04 });
     let mods = ui.input(|i| i.modifiers);
     let other_drag = lt.drag_from.is_some_and(|f| f != side);
+    let same_drag = lt.drag_from == Some(side);
     let mut drop_rect: Option<egui::Rect> = None;
-    let mut drop_name: Option<String> = None;
+    let mut drop_name: Option<DropTo> = None;
+    let mut drawn: Vec<(String, egui::Rect)> = vec![];
     let mut drag_start: Option<Vec<Entry>> = None;
     let mut focus_click = false;
     let ui_width = ui.available_width() - 12.0;
@@ -2057,7 +2542,14 @@ fn file_table(ui: &mut egui::Ui, id: (&str, u64), entries: &[Entry], view: &mut 
                 for _ in 1..ncols {
                     row.col(|_| {});
                 }
-                if row.response().double_clicked() {
+                let r = row.response();
+                drawn.push(("..".into(), r.rect));
+                // entries of this list dropped here move one folder up
+                if same_drag && r.contains_pointer() {
+                    drop_rect = Some(r.rect);
+                    drop_name = Some(DropTo::Parent);
+                }
+                if r.double_clicked() {
                     menu_acts.push(Act::Up(side));
                 }
                 return;
@@ -2121,12 +2613,15 @@ fn file_table(ui: &mut egui::Ui, id: (&str, u64), entries: &[Entry], view: &mut 
             if r.clicked() || r.secondary_clicked() {
                 focus_click = true;
             }
-            // a drag from the other list over a folder: that folder becomes the target
-            if other_drag && e.is_dir && r.contains_pointer() {
+            drawn.push((e.name.clone(), r.rect));
+            // a drag over a folder: that folder becomes the target (from the other list: transfer
+            // into it; from this list: move into it, but not into a link or a dragged folder itself)
+            let own_target = same_drag && !e.is_link && !lt.dragged.contains(&e.name);
+            if e.is_dir && (other_drag || own_target) && r.contains_pointer() {
                 drop_rect = Some(r.rect);
-                drop_name = Some(e.name.clone());
+                drop_name = Some(DropTo::Dir(e.name.clone()));
             }
-            if r.drag_started() && can_transfer && !editing {
+            if r.drag_started() && (can_transfer || lt.can_drag) && !editing {
                 drag_start = Some(if selected.contains(&e.name) { sel_entries.clone() } else { vec![e.clone()] });
                 if !selected.contains(&e.name) {
                     ctx_row = Some(i - offset);
@@ -2161,6 +2656,7 @@ fn file_table(ui: &mut egui::Ui, id: (&str, u64), entries: &[Entry], view: &mut 
         ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
         *lt.drop_dir = Some(name);
     }
+    view.rows = drawn;
     if let Some(items) = drag_start {
         menu_acts.push(Act::DragStart(side, items));
     }
@@ -2453,11 +2949,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    thread_local! {
+        /// Error messages the file tab handed out in the test frames of this thread.
+        static ERRORS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+    }
+
+    fn keep_errors(events: Vec<FileEvent>) {
+        for e in events {
+            if let FileEvent::Error(m) = e {
+                ERRORS.with(|v| v.borrow_mut().push(m));
+            }
+        }
+    }
+
     fn view_frame(ctx: &egui::Context, ft: &mut FileTab, events: Vec<egui::Event>) {
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 700.0))), events, ..Default::default() };
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 1000.0))), events, ..Default::default() };
         let mut out = ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ft.ui(ui);
+                keep_errors(ft.ui(ui));
             });
         });
         out.textures_delta.clear();
@@ -2477,6 +2986,8 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         let ctx = egui::Context::default();
         let mut ft = FileTab::demo(1, globals());
+        // the local tree folded: the search for the path field below clicks all over the top
+        ft.globals.edit_favs(|f| f.tree.local_folded = true);
         ft.local = LocalSide::new(home.clone(), true);
         ft.local.view.selected.insert(".bun".into());
         ft.focus = Side::Local;
@@ -2552,20 +3063,20 @@ mod tests {
 
     /// One frame of the sidebar list in a 260 x 700 window, with these input events.
     fn side_frame(ctx: &egui::Context, ft: &mut FileTab, events: Vec<egui::Event>) {
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(if SIDE_WITH_MAIN.with(|c| c.get()) { 1200.0 } else { 260.0 }, 700.0))), events, ..Default::default() };
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(if SIDE_WITH_MAIN.with(|c| c.get()) { 1200.0 } else { 260.0 }, 1000.0))), events, ..Default::default() };
         let both = SIDE_WITH_MAIN.with(|c| c.get());
         let keys = SIDE_KEYS.with(|c| c.get());
         let mut out = ctx.run_ui(raw, |ui| {
             if both {
                 // the tab's own file view on screen too (SSH tab on "Both", or an FTP tab)
                 egui::Panel::left("test_side").exact_size(260.0).show(ui, |ui| {
-                    ft.side_ui(ui, false, keys);
+                    keep_errors(ft.side_ui(ui, false, keys));
                 });
                 egui::CentralPanel::default().show(ui, |ui| {
-                    ft.ui(ui);
+                    keep_errors(ft.ui(ui));
                 });
             } else {
-                ft.side_ui(ui, true, keys);
+                keep_errors(ft.side_ui(ui, true, keys));
             }
         });
         out.textures_delta.clear();
@@ -2583,13 +3094,10 @@ mod tests {
 
     /// The y of the row showing `name` (found by clicking down the list).
     fn side_row_y(ctx: &egui::Context, ft: &mut FileTab, name: &str) -> f32 {
-        for y in (0..700).step_by(5) {
-            side_click(ctx, ft, y as f32, egui::Modifiers::NONE);
-            if ft.remote_view.selected.len() == 1 && ft.remote_view.selected.contains(name) {
-                return y as f32;
-            }
+        for _ in 0..3 {
+            side_frame(ctx, ft, vec![]);
         }
-        panic!("no row for {name}");
+        row_at(&ft.side_view, name).y
     }
 
     /// While a file tab asks something in front of everything, the terminal beside it must not take the keys.
@@ -2630,6 +3138,303 @@ mod tests {
         let mut got: Vec<&String> = ft.remote_view.selected.iter().collect();
         got.sort();
         assert_eq!(got, vec![long_a, long_b, "css"], "Ctrl+click adds to the marks, also on a cut name");
+    }
+
+    fn press(p: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// Where the row showing `name` was drawn last (".." for the parent row); the first frames
+    /// only measure, so draw a few before asking.
+    fn row_at(v: &ListView, name: &str) -> egui::Pos2 {
+        v.rows.iter().filter(|(_, r)| r.is_finite()).find(|(n, _)| n == name).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no row {name}: {:?}", v.rows.iter().map(|(n, _)| n).collect::<Vec<_>>()))
+    }
+
+    /// Press at `from`, move in steps to `to`, release there; `frame` draws one frame.
+    fn drag_with(ctx: &egui::Context, ft: &mut FileTab, frame: fn(&egui::Context, &mut FileTab, Vec<egui::Event>), from: egui::Pos2, to: egui::Pos2) {
+        frame(ctx, ft, vec![egui::Event::PointerMoved(from)]);
+        frame(ctx, ft, vec![press(from, true)]);
+        for i in 1..=6 {
+            let p = from + (to - from) * (i as f32 / 6.0);
+            frame(ctx, ft, vec![egui::Event::PointerMoved(p)]);
+        }
+        frame(ctx, ft, vec![press(to, false)]);
+        frame(ctx, ft, vec![]);
+    }
+
+    fn moves(ft: &FileTab) -> Vec<(Vec<String>, String)> {
+        ft.demo_sent.iter().filter_map(|c| match c { Cmd::Move { from, to_dir } => Some((from.clone(), to_dir.clone())), _ => None }).collect()
+    }
+
+    #[test]
+    fn dragging_a_remote_file_onto_a_folder_of_the_same_list_sends_a_move() {
+        let ctx = egui::Context::default();
+        let mut ft = FileTab::demo(1, globals());
+        for _ in 0..3 {
+            view_frame(&ctx, &mut ft, vec![]);
+        }
+        let (a, b) = (row_at(&ft.remote_view, "index.html"), row_at(&ft.remote_view, "assets"));
+        drag_with(&ctx, &mut ft, view_frame, a, b);
+        assert_eq!(moves(&ft), vec![(vec!["/var/www/html/index.html".to_string()], "/var/www/html/assets".to_string())]);
+    }
+
+    #[test]
+    fn dragging_onto_the_parent_row_moves_one_level_up() {
+        let ctx = egui::Context::default();
+        let mut ft = FileTab::demo(1, globals());
+        for _ in 0..3 {
+            view_frame(&ctx, &mut ft, vec![]);
+        }
+        let (a, b) = (row_at(&ft.remote_view, "index.html"), row_at(&ft.remote_view, ".."));
+        drag_with(&ctx, &mut ft, view_frame, a, b);
+        assert_eq!(moves(&ft), vec![(vec!["/var/www/html/index.html".to_string()], "/var/www".to_string())]);
+    }
+
+    #[test]
+    fn a_short_click_or_a_drop_onto_itself_moves_nothing() {
+        let ctx = egui::Context::default();
+        let mut ft = FileTab::demo(1, globals());
+        for _ in 0..3 {
+            view_frame(&ctx, &mut ft, vec![]);
+        }
+        let a = row_at(&ft.remote_view, "assets");
+        view_frame(&ctx, &mut ft, vec![egui::Event::PointerMoved(a)]);
+        view_frame(&ctx, &mut ft, vec![press(a, true)]);
+        view_frame(&ctx, &mut ft, vec![press(a, false)]);
+        drag_with(&ctx, &mut ft, view_frame, a, a + Vec2::new(30.0, 2.0));
+        assert!(moves(&ft).is_empty(), "{:?}", moves(&ft));
+    }
+
+    #[test]
+    fn local_drag_onto_a_folder_moves_it_on_disk() {
+        let base = std::env::temp_dir().join(format!("osulzer-connect-local-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("dst")).unwrap();
+        std::fs::write(base.join("f.txt"), "x").unwrap();
+        let ctx = egui::Context::default();
+        let mut ft = FileTab::demo(1, globals());
+        ft.local = LocalSide::new(base.clone(), true);
+        for _ in 0..3 {
+            view_frame(&ctx, &mut ft, vec![]);
+        }
+        let (a, b) = (row_at(&ft.local.view, "f.txt"), row_at(&ft.local.view, "dst"));
+        drag_with(&ctx, &mut ft, view_frame, a, b);
+        let moved = base.join("dst/f.txt").is_file() && !base.join("f.txt").exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(moved, "the file was not moved");
+        assert!(moves(&ft).is_empty());
+    }
+
+    #[test]
+    fn a_drag_from_the_sidebar_list_moves_once() {
+        let ctx = egui::Context::default();
+        let mut ft = FileTab::demo(1, globals());
+        SIDE_WITH_MAIN.with(|c| c.set(true));
+        for _ in 0..3 {
+            side_frame(&ctx, &mut ft, vec![]);
+        }
+        let (a, b) = (row_at(&ft.side_view, "about.html"), row_at(&ft.side_view, "css"));
+        drag_with(&ctx, &mut ft, side_frame, a, b);
+        SIDE_WITH_MAIN.with(|c| c.set(false));
+        assert_eq!(moves(&ft), vec![(vec!["/var/www/html/about.html".to_string()], "/var/www/html/css".to_string())]);
+        // and with only the sidebar on screen
+        let ctx = egui::Context::default();
+        let mut ft = FileTab::demo(1, globals());
+        for _ in 0..3 {
+            side_frame(&ctx, &mut ft, vec![]);
+        }
+        let (a, b) = (row_at(&ft.side_view, "about.html"), row_at(&ft.side_view, "css"));
+        drag_with(&ctx, &mut ft, side_frame, a, b);
+        assert_eq!(moves(&ft).len(), 1);
+    }
+
+    #[test]
+    fn a_queued_path_cannot_be_moved() {
+        let ctx = egui::Context::default();
+        let mut ft = FileTab::demo(1, globals());
+        lock(&ft.tab.shared).queue.push(crate::ftp::session::QueueItem::new(99, crate::ftp::session::Direction::Upload, PathBuf::new(), "/var/www/html/index.html".into(), 1));
+        for _ in 0..3 {
+            view_frame(&ctx, &mut ft, vec![]);
+        }
+        let (a, b) = (row_at(&ft.remote_view, "index.html"), row_at(&ft.remote_view, "assets"));
+        drag_with(&ctx, &mut ft, view_frame, a, b);
+        assert!(moves(&ft).is_empty());
+        assert!(ERRORS.with(|e| e.borrow().len()) > 0, "the person is told why");
+    }
+
+    /// The tree row of `path` at `place`: (row centre, arrow centre).
+    fn tree_at(ft: &FileTab, place: TreePlace, path: &str) -> (egui::Pos2, egui::Pos2) {
+        ft.tree_rows.iter().find(|(pl, p, r, _)| *pl == place && p == path && r.is_finite()).map(|(_, _, r, a)| (r.center(), a.center())).unwrap_or_else(|| panic!("no tree row {path}: {:?}", ft.tree_rows.iter().map(|(_, p, _, _)| p).collect::<Vec<_>>()))
+    }
+
+    fn click_at(ctx: &egui::Context, ft: &mut FileTab, frame: fn(&egui::Context, &mut FileTab, Vec<egui::Event>), p: egui::Pos2) {
+        frame(ctx, ft, vec![egui::Event::PointerMoved(p)]);
+        frame(ctx, ft, vec![press(p, true)]);
+        frame(ctx, ft, vec![press(p, false)]);
+        frame(ctx, ft, vec![]);
+    }
+
+    fn tab_tree(ctx: &egui::Context) -> FileTab {
+        let mut ft = FileTab::demo(1, globals());
+        for _ in 0..3 {
+            view_frame(ctx, &mut ft, vec![]);
+        }
+        ft
+    }
+
+    #[test]
+    fn clicking_a_tree_folder_opens_it() {
+        let ctx = egui::Context::default();
+        let mut ft = tab_tree(&ctx);
+        let (row, _) = tree_at(&ft, TreePlace::Tab, "/var/www");
+        click_at(&ctx, &mut ft, view_frame, row + Vec2::new(40.0, 0.0));
+        assert!(ft.demo_sent.iter().any(|c| matches!(c, Cmd::List(d) if d == "/var/www")), "the folder was not opened");
+    }
+
+    #[test]
+    fn opening_an_unloaded_folder_asks_for_its_subfolders() {
+        let ctx = egui::Context::default();
+        let mut ft = tab_tree(&ctx);
+        let (_, arrow) = tree_at(&ft, TreePlace::Tab, "/var/www/html/uploads");
+        click_at(&ctx, &mut ft, view_frame, arrow);
+        assert!(ft.demo_sent.iter().any(|c| matches!(c, Cmd::ListDirs(d) if d == "/var/www/html/uploads")), "no ListDirs");
+        assert!(!ft.demo_sent.iter().any(|c| matches!(c, Cmd::List(_))), "the arrow opened the folder");
+        assert!(lock(&ft.tab.shared).tree.node("/var/www/html/uploads").is_some_and(|n| n.loading));
+    }
+
+    #[test]
+    fn a_folder_left_loading_is_asked_for_again() {
+        let ctx = egui::Context::default();
+        let mut ft = tab_tree(&ctx);
+        lock(&ft.tab.shared).tree.set_loading("/var/www/html/uploads");
+        let (_, arrow) = tree_at(&ft, TreePlace::Tab, "/var/www/html/uploads");
+        click_at(&ctx, &mut ft, view_frame, arrow);
+        assert!(ft.demo_sent.iter().any(|c| matches!(c, Cmd::ListDirs(d) if d == "/var/www/html/uploads")), "not asked again");
+    }
+
+    #[test]
+    fn dropping_onto_a_tree_folder_moves_there() {
+        let ctx = egui::Context::default();
+        let mut ft = tab_tree(&ctx);
+        let a = row_at(&ft.remote_view, "index.html");
+        let (b, _) = tree_at(&ft, TreePlace::Tab, "/var/www");
+        drag_with(&ctx, &mut ft, view_frame, a, b);
+        assert_eq!(moves(&ft), vec![(vec!["/var/www/html/index.html".to_string()], "/var/www".to_string())]);
+    }
+
+    #[test]
+    fn dropping_local_files_onto_a_tree_folder_uploads_there() {
+        let ctx = egui::Context::default();
+        let mut ft = tab_tree(&ctx);
+        let a = row_at(&ft.local.view, "robots.txt");
+        let (b, _) = tree_at(&ft, TreePlace::Tab, "/var/www/html/css");
+        drag_with(&ctx, &mut ft, view_frame, a, b);
+        assert_eq!(ft.demo_transfers, vec![(Side::Local, "/var/www/html/css".to_string())]);
+    }
+
+    #[test]
+    fn folding_the_tree_keeps_only_its_header() {
+        let ctx = egui::Context::default();
+        let mut ft = tab_tree(&ctx);
+        let fold = ft.tree_fold[0].expect("fold button drawn").center();
+        click_at(&ctx, &mut ft, view_frame, fold);
+        assert!(ft.globals.favs().tree.tab_folded, "not folded");
+        assert!(!ft.globals.favs().tree.side_folded);
+        assert!(ft.tree_rows.iter().all(|(pl, ..)| *pl != TreePlace::Tab), "rows still drawn");
+    }
+
+    /// A demo tab whose local side shows `base/a` (with `base/a/b` and the file `base/a/f.txt`).
+    fn local_tree_tab(ctx: &egui::Context, name: &str) -> (FileTab, PathBuf) {
+        let base = local::normalize(&std::env::temp_dir().join(format!("osulzer-connect-ltree-{name}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a").join("b")).unwrap();
+        std::fs::write(base.join("a").join("f.txt"), "x").unwrap();
+        let mut ft = FileTab::demo(1, globals());
+        ft.local = LocalSide::new(base.join("a"), true);
+        for _ in 0..4 {
+            view_frame(ctx, &mut ft, vec![]);
+        }
+        (ft, base)
+    }
+
+    #[test]
+    fn the_local_tree_shows_the_chain_and_opens_a_folder_on_click() {
+        let ctx = egui::Context::default();
+        let (mut ft, base) = local_tree_tab(&ctx, "click");
+        let (row, _) = tree_at(&ft, TreePlace::Local, &local::tree_path(&base.join("a").join("b")));
+        click_at(&ctx, &mut ft, view_frame, row + Vec2::new(30.0, 0.0));
+        let dir = ft.local.dir.clone();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(dir, base.join("a").join("b"));
+    }
+
+    #[test]
+    fn the_local_tree_follows_the_local_folder() {
+        let ctx = egui::Context::default();
+        let (ft, base) = local_tree_tab(&ctx, "scroll");
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(ft.tree_scrolled[TreePlace::Local.index()], local::tree_path(&base.join("a")), "the local tree scrolls to the server's folder");
+    }
+
+    #[test]
+    fn a_folder_made_in_the_app_shows_in_the_local_tree() {
+        let ctx = egui::Context::default();
+        let (mut ft, base) = local_tree_tab(&ctx, "mkdir");
+        ft.confirm_dialog(Dialog::Mkdir { side: Side::Local, name: "neu".into() });
+        for _ in 0..3 {
+            view_frame(&ctx, &mut ft, vec![]);
+        }
+        let shown = ft.tree_rows.iter().any(|(pl, p, ..)| *pl == TreePlace::Local && *p == local::tree_path(&base.join("a").join("neu")));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(shown, "the new folder is missing in the tree");
+    }
+
+    #[test]
+    fn refreshing_the_local_side_keeps_the_drives() {
+        let ctx = egui::Context::default();
+        let (mut ft, base) = local_tree_tab(&ctx, "refresh");
+        ft.apply(vec![Act::Refresh(Side::Local)]);
+        let _ = std::fs::remove_dir_all(&base);
+        if cfg!(windows) {
+            assert!(ft.local_tree.node("/").is_some(), "the drives are asked for again");
+        }
+    }
+
+    #[test]
+    fn a_local_drag_onto_a_local_tree_folder_moves_it() {
+        let ctx = egui::Context::default();
+        let (mut ft, base) = local_tree_tab(&ctx, "move");
+        let a = row_at(&ft.local.view, "f.txt");
+        let (b, _) = tree_at(&ft, TreePlace::Local, &local::tree_path(&base));
+        drag_with(&ctx, &mut ft, view_frame, a, b);
+        let moved = base.join("f.txt").is_file() && !base.join("a").join("f.txt").exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(moved, "the file was not moved up");
+    }
+
+    #[test]
+    fn a_server_drag_onto_a_local_tree_folder_downloads_there() {
+        let ctx = egui::Context::default();
+        let (mut ft, base) = local_tree_tab(&ctx, "down");
+        let a = row_at(&ft.remote_view, "index.html");
+        let (b, _) = tree_at(&ft, TreePlace::Local, &local::tree_path(&base.join("a").join("b")));
+        drag_with(&ctx, &mut ft, view_frame, a, b);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(ft.demo_transfers, vec![(Side::Remote, base.join("a").join("b").display().to_string())]);
+    }
+
+    #[test]
+    fn the_sidebar_shows_the_tree_too() {
+        let ctx = egui::Context::default();
+        let mut ft = FileTab::demo(1, globals());
+        for _ in 0..3 {
+            side_frame(&ctx, &mut ft, vec![]);
+        }
+        let (row, _) = tree_at(&ft, TreePlace::Side, "/var/www/html");
+        let (a, b) = (row_at(&ft.side_view, "about.html"), tree_at(&ft, TreePlace::Side, "/var/www/html/uploads").0);
+        assert!(row.y < a.y, "the tree is above the list");
+        drag_with(&ctx, &mut ft, side_frame, a, b);
+        assert_eq!(moves(&ft), vec![(vec!["/var/www/html/about.html".to_string()], "/var/www/html/uploads".to_string())]);
     }
 
     #[test]

@@ -30,6 +30,26 @@ pub struct LocalFavs {
     pub hide_places: bool,
     pub hide_drives: bool,
     pub hidden: Vec<PathBuf>,
+    /// Height and folding of the server's folder tree, in the tab and in the sidebar.
+    pub tree: TreeLayout,
+}
+
+/// Where the folder tree of a server stands: its height above the list, or folded to its header.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TreeLayout {
+    pub tab_h: f32,
+    pub tab_folded: bool,
+    pub side_h: f32,
+    pub side_folded: bool,
+    pub local_h: f32,
+    pub local_folded: bool,
+}
+
+impl Default for TreeLayout {
+    fn default() -> Self {
+        TreeLayout { tab_h: 160.0, tab_folded: false, side_h: 180.0, side_folded: false, local_h: 160.0, local_folded: false }
+    }
 }
 
 impl LocalFavs {
@@ -128,6 +148,18 @@ mod tests {
         assert_eq!(FtpState::load_from(&p).favs, f);
         std::fs::write(&p, "{}").unwrap();
         assert_eq!(FtpState::load_from(&p).favs, LocalFavs::default());
+    }
+
+    #[test]
+    fn the_folder_tree_layout_has_defaults_and_is_kept() {
+        let f: LocalFavs = serde_json::from_str("{}").unwrap();
+        assert_eq!(f.tree, TreeLayout { tab_h: 160.0, tab_folded: false, side_h: 180.0, side_folded: false, local_h: 160.0, local_folded: false });
+        let mut f = LocalFavs::default();
+        f.tree.tab_h = 222.0;
+        f.tree.side_folded = true;
+        let p = tempdir().join("ftp.json");
+        FtpState { favs: f.clone(), ..Default::default() }.save_to(&p).unwrap();
+        assert_eq!(FtpState::load_from(&p).favs.tree, f.tree);
     }
 
     #[test]

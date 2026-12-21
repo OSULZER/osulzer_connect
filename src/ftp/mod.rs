@@ -11,6 +11,7 @@ pub mod remote;
 pub mod session;
 pub mod state;
 pub mod trail;
+pub mod tree;
 pub mod view;
 pub mod dialogs;
 pub mod queue;

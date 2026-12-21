@@ -21,6 +21,8 @@ pub struct Settings {
     pub warn_multiline_paste: bool,
     pub backspace_ctrl_h: bool,
     pub confirm_close: bool,
+    /// Open the tabs of the last run again at start: "ask" (asked when closing), "always" or "never".
+    pub reopen_sessions: String,
     /// The flight through stars behind the start page.
     pub home_animation: bool,
     /// A deliberately unfunny line under the name on the start page.
@@ -113,6 +115,7 @@ impl Default for Settings {
             warn_multiline_paste: true,
             backspace_ctrl_h: false,
             confirm_close: true,
+            reopen_sessions: "ask".into(),
             home_animation: true,
             home_quips: true,
             ssh_keepalive: true,
@@ -230,9 +233,12 @@ pub struct Store {
     /// Recently started sessions, newest first.
     #[serde(deserialize_with = "known_sessions")]
     pub recent: Vec<Session>,
-    /// Sessions open when the app was last closed ("Recover previous sessions").
-    #[serde(deserialize_with = "known_sessions")]
-    pub last_open: Vec<Session>,
+    /// Tabs open when the app was last closed, to be connected again at the next start
+    /// (empty when the person chose not to).
+    #[serde(deserialize_with = "known_open_tabs")]
+    pub reopen: Vec<OpenTab>,
+    /// Which of `reopen` was the tab in front.
+    pub reopen_active: usize,
     /// Team connections: what this computer shares and what it takes over.
     pub team: crate::team::TeamState,
 }
@@ -248,6 +254,46 @@ fn known_sessions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Session>
         crate::dlog!("store", "{} of {all} stored sessions could not be read and are left out", all - known.len());
     }
     Ok(known)
+}
+
+/// A tab to connect again at start: its session and the folders its file view showed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct OpenTab {
+    pub session: Session,
+    /// Server folder of the file view (FTP, SFTP, the SFTP sidebar of an SSH tab); empty: none.
+    pub remote_dir: String,
+    /// Local folder of the file view; empty: none.
+    pub local_dir: String,
+}
+
+/// Like `known_sessions`, for the tabs to open again.
+fn known_open_tabs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<OpenTab>, D::Error> {
+    let raw: Vec<serde_json::Value> = Deserialize::deserialize(d)?;
+    Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+}
+
+/// What closing the window asks.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ExitAsk {
+    /// Nothing: close at once.
+    None,
+    /// "Close all tabs and exit?" as before.
+    Plain,
+    /// Whether to open the sessions again at the next start.
+    Reopen,
+}
+
+/// The question when the window is closed: `reopen` is the setting, `restorable` the tabs with a
+/// session, `open` the terminal and file tabs, `busy` the running transfers.
+pub fn exit_question(reopen: &str, restorable: usize, open: usize, confirm_close: bool, busy: usize) -> ExitAsk {
+    if reopen == "ask" && restorable > 0 {
+        ExitAsk::Reopen
+    } else if (open > 0 && confirm_close) || busy > 0 {
+        ExitAsk::Plain
+    } else {
+        ExitAsk::None
+    }
 }
 
 /// Settings folder name, and the one of the app's earlier name (copied over once).
@@ -681,8 +727,36 @@ mod tests {
         let s: Store = serde_json::from_str(text).unwrap();
         assert_eq!(s.sessions.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["a"]);
         assert!(s.recent.is_empty());
-        assert_eq!(s.last_open.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["f"]);
         assert_eq!(s.folders, vec!["A".to_string()]);
+    }
+
+    #[test]
+    fn reopen_entries_of_dropped_types_are_skipped() {
+        let text = r#"{"reopen":[{"session":{"name":"x","kind":"Xdmcp"}},{"session":{"name":"f","kind":"Ftp","host":"h"},"remote_dir":"/www"}]}"#;
+        let s: Store = serde_json::from_str(text).unwrap();
+        assert_eq!(s.reopen.len(), 1);
+        assert_eq!(s.reopen[0].session.name, "f");
+        assert_eq!(s.reopen[0].remote_dir, "/www");
+    }
+
+    #[test]
+    fn reopen_round_trips() {
+        let mut s = Store::default();
+        s.reopen = vec![OpenTab { session: Session { name: "a".into(), ..Default::default() }, remote_dir: "/r".into(), local_dir: "C:/l".into() }];
+        s.reopen_active = 0;
+        let back: Store = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.reopen, s.reopen);
+    }
+
+    #[test]
+    fn exit_question_cases() {
+        assert_eq!(Settings::default().reopen_sessions, "ask");
+        assert_eq!(exit_question("ask", 2, 2, false, 0), ExitAsk::Reopen);
+        assert_eq!(exit_question("ask", 0, 1, true, 0), ExitAsk::Plain);
+        assert_eq!(exit_question("ask", 0, 0, false, 0), ExitAsk::None);
+        assert_eq!(exit_question("always", 2, 2, false, 0), ExitAsk::None);
+        assert_eq!(exit_question("never", 2, 2, true, 0), ExitAsk::Plain);
+        assert_eq!(exit_question("never", 0, 0, false, 1), ExitAsk::Plain);
     }
 
     #[test]

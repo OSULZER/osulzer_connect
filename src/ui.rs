@@ -1594,8 +1594,16 @@ impl App {
         if self.store.settings.home_animation {
             crate::homeart::show(ui, rect, bg, self.screenshot.is_some());
         }
-        // only the logo and the name, in the middle
-        let c = rect.center() - Vec2::new(0.0, 40.0);
+        // the logo and the name in the middle; with recent connections, both together centred
+        let recent: Vec<Session> = self.store.recent.iter().take(10).cloned().collect();
+        const ROW: f32 = 30.0;
+        let list_h = if recent.is_empty() { 0.0 } else { 28.0 + 22.0 + recent.len() as f32 * ROW + 8.0 };
+        let c = if recent.is_empty() {
+            rect.center() - Vec2::new(0.0, 40.0)
+        } else {
+            let top = (rect.center().y - (208.0 + list_h) / 2.0).max(rect.top() + 24.0);
+            egui::pos2(rect.center().x, top + 48.0)
+        };
         let logo = egui::Rect::from_center_size(c, Vec2::splat(96.0));
         theme::logo(ui.painter(), logo, 20.0, ">_", egui::FontId::monospace(38.0));
         let p = theme::pal();
@@ -1614,6 +1622,45 @@ impl App {
             let click = ui.interact(r.expand(6.0), id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             if click.clicked() {
                 ui.data_mut(|d| d.insert_temp(id, next_quip(i, chance(), HOME_QUIPS.len())));
+            }
+        }
+        if !recent.is_empty() {
+            self.home_recent(ui, egui::pos2(c.x, c.y + 160.0 + 28.0), &recent);
+        }
+    }
+
+    /// The last connections started, on the start page: a click connects again.
+    fn home_recent(&mut self, ui: &mut egui::Ui, top: egui::Pos2, recent: &[Session]) {
+        const ROW: f32 = 30.0;
+        let p = theme::pal();
+        let w = 380.0_f32.min(ui.max_rect().width() - 32.0);
+        let painter = ui.painter().clone();
+        painter.text(egui::pos2(top.x - w / 2.0 + 4.0, top.y + 8.0), egui::Align2::LEFT_CENTER, t("ui.home.recent"), egui::FontId::proportional(12.5), p.weak);
+        let card = egui::Rect::from_min_size(egui::pos2(top.x - w / 2.0, top.y + 22.0), Vec2::new(w, recent.len() as f32 * ROW + 8.0));
+        painter.rect_filled(card, 8.0, p.card.gamma_multiply(0.92));
+        painter.rect_stroke(card, 8.0, egui::Stroke::new(1.0, p.border.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+        for (n, s) in recent.iter().enumerate() {
+            let row = egui::Rect::from_min_size(card.left_top() + Vec2::new(4.0, 4.0 + n as f32 * ROW), Vec2::new(w - 8.0, ROW));
+            let r = ui.interact(row, egui::Id::new(("home_recent", n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r.hovered() {
+                painter.rect_filled(row, 5.0, ui.visuals().widgets.hovered.weak_bg_fill);
+            }
+            let (label, rgb) = s.badge();
+            let badge = theme::kind_badge(&painter, egui::pos2(row.left() + 8.0, row.center().y), label, rgb);
+            let name = s.display_name();
+            let host = if s.host.is_empty() || name.contains(s.host.as_str()) { String::new() } else { s.host.clone() };
+            let mut right = row.right() - 10.0;
+            if !host.is_empty() {
+                let g = painter.layout_job(one_line(host, 12.0, p.weak, (w * 0.4).max(0.0)));
+                right -= g.size().x;
+                painter.galley(egui::pos2(right, row.center().y - g.size().y / 2.0), g, p.weak);
+                right -= 12.0;
+            }
+            let nx = badge.right() + 9.0;
+            let g = painter.layout_job(one_line(name, 13.5, p.text, right - nx));
+            painter.galley(egui::pos2(nx, row.center().y - g.size().y / 2.0), g, p.text);
+            if r.clicked() {
+                self.actions.push(Action::Open(s.clone()));
             }
         }
     }
@@ -1777,24 +1824,58 @@ impl App {
             if crate::theme::escape(ctx) {
                 self.win.confirm_exit = false;
             }
+            let restorable = self.tabs.iter().filter(|t| t.session.as_ref().is_some_and(crate::app::reopens)).count();
+            let ask_reopen = self.store.settings.reopen_sessions == "ask" && restorable > 0;
+            let dont_ask_id = egui::Id::new("exit_dont_ask");
             crate::theme::modal(egui::Id::new("confirm_exit")).show(ctx, |ui| {
                 ui.set_width(420.0);
                 let n = self.tabs.len() - 1;
                 let busy = self.files_busy();
                 let color = if busy > 0 { theme::pal().warn } else { theme::pal().accent };
-                theme::ask_header(ui, "✖", color, t("ui.exit"), &tf("ui.exit.text", &[("n", &n)]));
+                if ask_reopen {
+                    theme::ask_header(ui, "✖", color, t("ui.exit"), &tf("ui.exit.reopen_head", &[("n", &restorable)]));
+                    ui.add(egui::Label::new(t("ui.exit.reopen_text")).wrap());
+                } else {
+                    theme::ask_header(ui, "✖", color, t("ui.exit"), &tf("ui.exit.text", &[("n", &n)]));
+                }
                 if busy > 0 {
                     theme::ask_box(ui, |ui| {
                         ui.colored_label(theme::pal().warn, tf("ftp.exit.busy", &[("n", &busy)]));
                     });
                 }
-                match theme::ask_buttons(ui, &[(t("common.cancel"), theme::Btn::Plain), (t("ui.exit"), theme::Btn::Primary)]) {
-                    Some(1) => {
+                if ask_reopen {
+                    let mut dont_ask = ui.data(|d| d.get_temp::<bool>(dont_ask_id)).unwrap_or(false);
+                    ui.add_space(4.0);
+                    if ui.checkbox(&mut dont_ask, t("ui.exit.dont_ask")).changed() {
+                        ui.data_mut(|d| d.insert_temp(dont_ask_id, dont_ask));
+                    }
+                    let answer = match theme::ask_buttons(ui, &[(t("common.cancel"), theme::Btn::Plain), (t("ui.exit.no"), theme::Btn::Plain), (t("ui.exit.yes"), theme::Btn::Primary)]) {
+                        Some(0) => {
+                            self.win.confirm_exit = false;
+                            None
+                        }
+                        Some(b) => Some(b == 2),
+                        None if ui.input(|i| i.key_pressed(egui::Key::Enter)) => Some(true),
+                        None => None,
+                    };
+                    if let Some(yes) = answer {
+                        if dont_ask {
+                            self.store.settings.reopen_sessions = if yes { "always" } else { "never" }.into();
+                            self.dirty = true;
+                        }
+                        self.exit_reopen = Some(yes);
                         self.win.confirm_exit = false;
                         self.actions.push(Action::Exit);
                     }
-                    Some(_) => self.win.confirm_exit = false,
-                    None => {}
+                } else {
+                    match theme::ask_buttons(ui, &[(t("common.cancel"), theme::Btn::Plain), (t("ui.exit"), theme::Btn::Primary)]) {
+                        Some(1) => {
+                            self.win.confirm_exit = false;
+                            self.actions.push(Action::Exit);
+                        }
+                        Some(_) => self.win.confirm_exit = false,
+                        None => {}
+                    }
                 }
             });
         }
@@ -2153,6 +2234,18 @@ impl App {
                                         });
                                         r.toggle(t("update.setting_check"), t("update.setting_hint"), &mut st.update_check);
                                         r.toggle(t("ui.settings.confirm_close"), "", &mut st.confirm_close);
+                                        r.row(t("settings.reopen.label"), t("settings.reopen.hint"), |ui| {
+                                            let label = |v: &str| match v {
+                                                "always" => t("settings.reopen.always"),
+                                                "never" => t("settings.reopen.never"),
+                                                _ => t("settings.reopen.ask"),
+                                            };
+                                            egui::ComboBox::from_id_salt("reopen_sessions").selected_text(label(&st.reopen_sessions)).show_ui(ui, |ui| {
+                                                for v in ["ask", "always", "never"] {
+                                                    ui.selectable_value(&mut st.reopen_sessions, v.to_string(), label(v));
+                                                }
+                                            });
+                                        });
                                     }) as usize;
                                     found += group(ui, q, t("set.g.local"), |r| {
                                         r.row(t("ui.settings.shell"), t("set.hint.shell"), |ui| text(ui, &mut st.shell, "<$SHELL>")); // i18n-ok

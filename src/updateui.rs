@@ -167,6 +167,7 @@ impl App {
     /// "Restart": close this window the normal way; the new program starts once everything is saved.
     fn update_restart(&mut self, ctx: &egui::Context) {
         self.update.restart_with = self.update.ready.clone();
+        self.exit_reopen = Some(crate::app::update_restart_reopens(&self.store.settings.reopen_sessions));
         self.exit_ok = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }

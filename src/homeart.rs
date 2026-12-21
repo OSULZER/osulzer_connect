@@ -64,15 +64,28 @@ pub fn show(ui: &egui::Ui, rect: egui::Rect, bg: Color32, still: bool) {
     let time = if still { 4.0 } else { ui.input(|i| i.time) as f32 };
     let p = crate::theme::pal();
     paint(ui.painter(), rect, time, bg, crate::theme::tint(bg, p.accent, 0.75), crate::theme::tint(bg, p.primary, 0.75));
-    // No repaints while nobody looks.
-    if !still && ui.input(|i| i.focused) {
+    // Moving whenever the page can be seen, with or without focus; no repaints while minimized.
+    let minimized = ui.input(|i| i.viewport().minimized).unwrap_or(false);
+    if keeps_moving(still, minimized) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
     }
+}
+
+/// Whether the stars ask for the next picture: not in screenshots, not while the window is minimized.
+fn keeps_moving(still: bool, minimized: bool) -> bool {
+    !still && !minimized
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stars_move_without_focus_but_not_when_minimized() {
+        assert!(keeps_moving(false, false));
+        assert!(!keeps_moving(false, true));
+        assert!(!keeps_moving(true, false));
+    }
 
     #[test]
     fn a_star_comes_nearer_and_moves_away_from_the_middle() {

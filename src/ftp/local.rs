@@ -270,9 +270,160 @@ pub fn rename(dir: &Path, old: &str, new: &str) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
+/// Moves entries of `dir` into `target`, one result per name. Never replaces an entry of the
+/// same name (whatever its case), and never moves a folder into itself.
+pub fn move_into(dir: &Path, names: &[String], target: &Path) -> Vec<(String, std::io::Result<()>)> {
+    use std::io::{Error, ErrorKind};
+    let there: Vec<String> = std::fs::read_dir(target)
+        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect())
+        .unwrap_or_default();
+    names
+        .iter()
+        .map(|name| {
+            let from = child(dir, name);
+            let r = if target == dir || target.starts_with(&from) {
+                Err(Error::new(ErrorKind::InvalidInput, t("ftp.err.move_into_itself")))
+            } else if there.contains(&name.to_lowercase()) {
+                Err(Error::new(ErrorKind::AlreadyExists, tf("ftp.err.move_exists", &[("name", &name)])))
+            } else {
+                std::fs::rename(&from, target.join(name))
+            };
+            (name.clone(), r)
+        })
+        .collect()
+}
+
+/// A local folder as a path of the folder tree: "/" and the parts joined by "/". On Windows the
+/// drives sit below an invisible "/" (`C:\Users` is "/C:/Users", a network share `\\srv\share` is
+/// one part); elsewhere the path stays as it is.
+pub fn tree_path(p: &Path) -> String {
+    if !cfg!(windows) {
+        let s = p.to_string_lossy().to_string();
+        return if s.is_empty() { "/".into() } else { s };
+    }
+    let s = normalize(p).to_string_lossy().to_string();
+    if s.is_empty() {
+        return "/".into();
+    }
+    let (root, rest) = if let Some(unc) = s.strip_prefix("\\\\") {
+        // the server and share together are the top part
+        let mut it = unc.splitn(3, '\\');
+        let (srv, share, rest) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
+        (format!("\\\\{srv}\\{share}"), rest.to_string())
+    } else {
+        let (d, rest) = s.split_once('\\').unwrap_or((&s, ""));
+        (d.to_string(), rest.to_string())
+    };
+    let mut out = format!("/{root}");
+    for part in rest.split('\\').filter(|x| !x.is_empty()) {
+        out.push('/');
+        out.push_str(part);
+    }
+    out
+}
+
+/// The local folder of a tree path (see `tree_path`).
+pub fn from_tree_path(s: &str) -> PathBuf {
+    if !cfg!(windows) {
+        return PathBuf::from(s);
+    }
+    let mut parts = s.split('/').filter(|x| !x.is_empty());
+    let Some(root) = parts.next() else { return PathBuf::new() };
+    let rest: Vec<&str> = parts.collect();
+    let root = if root.ends_with(':') { format!("{root}\\") } else { root.to_string() };
+    if rest.is_empty() {
+        return PathBuf::from(root);
+    }
+    let sep = if root.ends_with('\\') { "" } else { "\\" };
+    PathBuf::from(format!("{root}{sep}{}", rest.join("\\")))
+}
+
+/// Only the folders in `dir`, by name (for the tree: no sizes or times are read).
+pub fn subdirs(dir: &Path) -> Result<Vec<Entry>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|f| f.is_dir()))
+        .map(|e| Entry { name: e.file_name().to_string_lossy().to_string(), is_dir: true, ..Default::default() })
+        .collect())
+}
+
+/// The top of the local tree: the drives (Windows) as tree entries, or nothing ("/" is the root).
+pub fn tree_roots() -> Vec<Entry> {
+    if !cfg!(windows) {
+        return vec![];
+    }
+    drives().into_iter().map(|e| Entry { name: e.name.trim_end_matches('\\').to_string(), is_dir: true, ..Default::default() }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subdirs_lists_only_folders() {
+        let d = scratch("subdirs");
+        std::fs::create_dir_all(d.join("x")).unwrap();
+        std::fs::write(d.join("f.txt"), "x").unwrap();
+        let names: Vec<String> = subdirs(&d).unwrap().into_iter().map(|e| e.name).collect();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(names, ["x"]);
+    }
+
+    #[test]
+    fn local_folders_map_to_tree_paths_and_back() {
+        if cfg!(windows) {
+            for (p, t) in [("C:\\Users\\demo", "/C:/Users/demo"), ("C:\\", "/C:"), ("\\\\srv\\share\\x", "/\\\\srv\\share/x"), ("", "/")] {
+                assert_eq!(tree_path(Path::new(p)), t, "{p}");
+                assert_eq!(from_tree_path(t), PathBuf::from(p), "{t}");
+            }
+            assert!(tree_roots().iter().all(|e| e.is_dir && !e.name.contains(['/', '\\']) && e.name.ends_with(':')));
+        } else {
+            assert_eq!(tree_path(Path::new("/home/demo")), "/home/demo");
+            assert_eq!(from_tree_path("/home/demo"), PathBuf::from("/home/demo"));
+            assert_eq!(tree_path(Path::new("/")), "/");
+        }
+    }
+
+    #[test]
+    fn move_into_moves_files_and_folders() {
+        let d = scratch("move-ok");
+        std::fs::write(d.join("a.txt"), "a").unwrap();
+        std::fs::create_dir_all(d.join("sub/inner")).unwrap();
+        std::fs::create_dir_all(d.join("dst")).unwrap();
+        let r = move_into(&d, &["a.txt".into(), "sub".into()], &d.join("dst"));
+        assert!(r.iter().all(|(_, r)| r.is_ok()), "{r:?}");
+        assert!(d.join("dst/a.txt").is_file() && d.join("dst/sub/inner").is_dir());
+        assert!(!d.join("a.txt").exists() && !d.join("sub").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn move_into_never_replaces() {
+        let d = scratch("move-clash");
+        std::fs::create_dir_all(d.join("dst")).unwrap();
+        std::fs::write(d.join("dst/A.txt"), "old").unwrap();
+        std::fs::write(d.join("a.txt"), "new").unwrap();
+        std::fs::write(d.join("b.txt"), "b").unwrap();
+        let r = move_into(&d, &["a.txt".into(), "b.txt".into()], &d.join("dst"));
+        assert_eq!(r[0].1.as_ref().unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(r[1].1.is_ok());
+        assert_eq!(std::fs::read_to_string(d.join("dst/A.txt")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn move_into_refuses_a_folder_into_itself() {
+        let d = scratch("move-self");
+        std::fs::create_dir_all(d.join("x/y")).unwrap();
+        let r = move_into(&d, &["x".into()], &d.join("x/y"));
+        assert_eq!(r[0].1.as_ref().unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        let r = move_into(&d, &["x".into()], &d);
+        assert_eq!(r[0].1.as_ref().unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(d.join("x/y").is_dir());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn a_throttle_does_it_at_once_and_then_once_per_pause() {

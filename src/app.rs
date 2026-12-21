@@ -359,6 +359,10 @@ pub struct App {
     /// dragged or a field being typed in writes the file once, not on every frame.
     save_at: Option<std::time::Instant>,
     pub exit_ok: bool,
+    /// The answer of the exit window to "open these sessions again at the next start?" (None: not asked).
+    pub exit_reopen: Option<bool>,
+    /// The tabs of the last run are still to be opened (once the lock screen is gone).
+    reopen_pending: bool,
     /// What all file tabs share: connection budgets, accepted keys, learned values, settings.
     pub ftp: std::sync::Arc<crate::ftp::session::Globals>,
     /// When ftp.json was last checked for changes to save.
@@ -368,6 +372,42 @@ pub struct App {
     ftp_settings_at: std::time::Instant,
     /// The update check, download and restart.
     pub update: crate::updateui::Updater,
+}
+
+/// The tabs to keep for the next start: `setting` is "ask", "always" or "never", `answer` the
+/// exit window's (None when it did not ask).
+fn reopen_list(setting: &str, answer: Option<bool>, tabs: Vec<crate::store::OpenTab>) -> Vec<crate::store::OpenTab> {
+    if answer.unwrap_or(setting == "always") { tabs } else { Vec::new() }
+}
+
+/// What to do about the tabs of the last run in this frame.
+#[derive(Debug, PartialEq, Eq)]
+enum ReopenStep {
+    /// Nothing yet (or nothing at all): not due, the lock screen or the vault window is up.
+    Wait,
+    /// Ask for the master password first: the tabs need saved passwords.
+    AskVault,
+    Open,
+}
+
+fn reopen_step(pending: bool, lock_screen: bool, vault_window: bool, needs_vault: bool) -> ReopenStep {
+    if !pending || lock_screen || vault_window {
+        ReopenStep::Wait
+    } else if needs_vault {
+        ReopenStep::AskVault
+    } else {
+        ReopenStep::Open
+    }
+}
+
+/// Whether a tab's session comes back at the next start: an unnamed local terminal is no stored session.
+pub fn reopens(s: &Session) -> bool {
+    !(s.kind == Kind::Shell && s.name.is_empty())
+}
+
+/// An update's restart brings the tabs back unless the setting says never.
+pub fn update_restart_reopens(setting: &str) -> bool {
+    setting != "never"
 }
 
 pub fn session_key(s: &Session) -> String {
@@ -472,6 +512,8 @@ impl App {
             dirty: false,
             save_at: None,
             exit_ok: false,
+            exit_reopen: None,
+            reopen_pending: false,
             ftp: crate::ftp::session::Globals::new(cc.egui_ctx.clone(), crate::ftp::convert::core_settings(&store_settings), &crate::ftp::state::FtpState::load()),
             ftp_saved_at: std::time::Instant::now(),
             ftp_settings: String::new(),
@@ -498,6 +540,7 @@ impl App {
         if app.screenshot.is_none() {
             app.auto_unlock();
         }
+        app.reopen_pending = !app.store.reopen.is_empty() && app.store.settings.reopen_sessions != "never" && app.screenshot.is_none();
         if (crate::vault::exists() && app.vault.is_none() && app.store.settings.master_prompt == "startup" && app.screenshot.is_none()) || preview_lock {
             app.lock_screen = true;
         }
@@ -593,6 +636,17 @@ impl App {
                     if let Some(t) = app.tabs.last_mut() {
                         t.files = Some(Box::new(ft));
                         t.view = TabView::Files;
+                    }
+                }
+                Some("ftp-tree") => {
+                    // the file view with the folder tree above the server list, and in the sidebar
+                    app.open_local(&cc.egui_ctx);
+                    let id = app.tabs.last().map(|t| t.id).unwrap_or(0);
+                    let ft = crate::ftp::view::FileTab::demo(id, app.ftp.clone());
+                    if let Some(t) = app.tabs.last_mut() {
+                        t.files = Some(Box::new(ft));
+                        t.view = TabView::Files;
+                        t.side = Some(Side::Sftp);
                     }
                 }
                 Some("sftp-side") => {
@@ -709,6 +763,51 @@ impl App {
 
     /// Start a session in a new tab (or hand it to the desktop).
     pub fn open_session(&mut self, ctx: &egui::Context, s: Session) {
+        self.open_session_at(ctx, s, "", "");
+    }
+
+    /// The open tabs with a session, for the next start, and which of them is in front.
+    fn open_tabs(&self) -> (Vec<crate::store::OpenTab>, usize) {
+        let mut out = Vec::new();
+        let mut active = 0;
+        for (i, t) in self.tabs.iter().enumerate() {
+            let Some(s) = t.session.as_ref().filter(|s| reopens(s)) else { continue };
+            if i == self.active {
+                active = out.len();
+            }
+            let (remote_dir, local_dir) = t.file_tab().map(|f| (f.remote_dir().to_string(), f.local_dir().to_string_lossy().into_owned())).unwrap_or_default();
+            out.push(crate::store::OpenTab { session: s.clone(), remote_dir, local_dir });
+        }
+        (out, active)
+    }
+
+    /// The tabs of the last run need saved passwords and the vault is still locked.
+    fn reopen_needs_vault(&self) -> bool {
+        self.vault.is_none() && crate::vault::exists() && self.screenshot.is_none() && !self.vault_declined
+            && self.store.reopen.iter().any(|o| o.session.kind.saves_password() && !self.passwords.contains_key(&session_key(&o.session)))
+    }
+
+    /// Open the tabs of the last run again, in their order, with the one in front again in front
+    /// (with their stored logins, like a click on the session).
+    fn reopen_last(&mut self, ctx: &egui::Context) {
+        let list = std::mem::take(&mut self.store.reopen);
+        let front = self.store.reopen_active;
+        let mut front_id = None;
+        for (i, o) in list.into_iter().enumerate() {
+            let before = self.tabs.len();
+            let s = self.apply_credential(o.session);
+            self.open_session_at(ctx, s, &o.remote_dir, &o.local_dir);
+            if i == front && self.tabs.len() > before {
+                front_id = self.tabs.last().map(|t| t.id);
+            }
+        }
+        if let Some(i) = front_id.and_then(|id| self.index_of(id)) {
+            self.active = i;
+        }
+    }
+
+    /// Like `open_session`; a file view starts in `remote_dir` and `local_dir` when they are given.
+    pub fn open_session_at(&mut self, ctx: &egui::Context, s: Session, remote_dir: &str, local_dir: &str) {
         let launch = match s.launch(self.store.settings.ssh_keepalive, &self.store.settings.default_login) {
             Ok(l) => l,
             Err(e) => {
@@ -755,8 +854,12 @@ impl App {
                         }
                         // the file view (SFTP) of the SSH tab: same server, same key or password
                         if kind == Kind::Ssh && s.sftp_browser && self.screenshot.is_none() {
-                            let site = crate::ftp::convert::site_from_ssh(&s, &self.store.settings.default_login, self.passwords.get(&session_key(&s)).cloned());
-                            let ft = crate::ftp::view::FileTab::new(id, site, self.ftp.clone(), PathBuf::from(s.local_dir.trim()), &self.store.settings.save_passwords);
+                            let mut site = crate::ftp::convert::site_from_ssh(&s, &self.store.settings.default_login, self.passwords.get(&session_key(&s)).cloned());
+                            if !remote_dir.is_empty() {
+                                site.remote_dir = remote_dir.to_string();
+                            }
+                            let local = if local_dir.is_empty() { s.local_dir.trim() } else { local_dir };
+                            let ft = crate::ftp::view::FileTab::new(id, site, self.ftp.clone(), PathBuf::from(local), &self.store.settings.save_passwords);
                             let view = TabView::from_setting(&self.store.settings.ssh_default_view);
                             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                                 tab.files = Some(Box::new(ft));
@@ -774,8 +877,11 @@ impl App {
                 }
             }
             Launch::Files => {
-                let site = crate::ftp::convert::site_from_session(&s, self.passwords.get(&session_key(&s)).cloned());
-                let local_dir = PathBuf::from(s.local_dir.trim());
+                let mut site = crate::ftp::convert::site_from_session(&s, self.passwords.get(&session_key(&s)).cloned());
+                if !remote_dir.is_empty() {
+                    site.remote_dir = remote_dir.to_string();
+                }
+                let local_dir = PathBuf::from(if local_dir.is_empty() { s.local_dir.trim() } else { local_dir });
                 let id = self.next_id;
                 let ft = crate::ftp::view::FileTab::new(id, site, self.ftp.clone(), local_dir, &self.store.settings.save_passwords);
                 self.new_tab(name, TabKind::Files(Box::new(ft)), Some(s));
@@ -1815,6 +1921,14 @@ impl eframe::App for App {
             self.lock_screen_ui(ui);
             return;
         }
+        match reopen_step(self.reopen_pending, self.lock_screen, self.vault_dialog.is_some(), self.reopen_needs_vault()) {
+            ReopenStep::Wait => {}
+            ReopenStep::AskVault => self.vault_dialog = Some(crate::pwui::VaultDialog::unlock(None)),
+            ReopenStep::Open => {
+                self.reopen_pending = false;
+                self.reopen_last(&ctx);
+            }
+        }
         self.screenshot_step(&ctx);
         self.poll_tabs(&ctx);
         self.poll_files();
@@ -1828,15 +1942,20 @@ impl eframe::App for App {
             self.exit_ok = false;
         } else if ctx.input(|i| i.viewport().close_requested()) && !self.exit_ok {
             let open = self.tabs.iter().filter(|t| matches!(t.kind, TabKind::Term(_) | TabKind::Files(_))).count();
-            if (open > 0 && self.store.settings.confirm_close) || self.files_busy() > 0 {
+            let restorable = self.tabs.iter().filter(|t| t.session.as_ref().is_some_and(reopens)).count();
+            if crate::store::exit_question(&self.store.settings.reopen_sessions, restorable, open, self.store.settings.confirm_close, self.files_busy()) == crate::store::ExitAsk::None {
+                self.exit_ok = true;
+            } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.win.confirm_exit = true;
-            } else {
-                self.exit_ok = true;
             }
         }
         if self.exit_ok && !self.update.applying() {
-            self.store.last_open = self.tabs.iter().filter_map(|t| t.session.clone()).collect();
+            if self.screenshot.is_none() {
+                let (tabs, active) = self.open_tabs();
+                self.store.reopen = reopen_list(&self.store.settings.reopen_sessions, self.exit_reopen, tabs);
+                self.store.reopen_active = active;
+            }
             for (_, mut p) in self.tunnel_procs.drain() {
                 let _ = p.child.kill();
             }
@@ -1977,6 +2096,54 @@ pub fn big_button_wide(ui: &mut egui::Ui, icon: &str, caption: &str, captions: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open_tab(name: &str) -> crate::store::OpenTab {
+        crate::store::OpenTab { session: Session { name: name.into(), ..Default::default() }, ..Default::default() }
+    }
+
+    #[test]
+    fn exit_without_reopen_clears_the_list() {
+        assert!(reopen_list("never", None, vec![open_tab("a")]).is_empty());
+        assert!(reopen_list("ask", Some(false), vec![open_tab("a")]).is_empty());
+        assert!(reopen_list("always", Some(false), vec![open_tab("a")]).is_empty());
+        // the update's restart and other exits without an answer keep nothing while the setting asks
+        assert!(reopen_list("ask", None, vec![open_tab("a")]).is_empty());
+    }
+
+    #[test]
+    fn exit_with_reopen_keeps_order() {
+        let names = |v: Vec<crate::store::OpenTab>| v.into_iter().map(|t| t.session.name).collect::<Vec<_>>();
+        assert_eq!(names(reopen_list("always", None, vec![open_tab("a"), open_tab("b")])), ["a", "b"]);
+        assert_eq!(names(reopen_list("ask", Some(true), vec![open_tab("b"), open_tab("a")])), ["b", "a"]);
+    }
+
+    #[test]
+    fn reopen_waits_for_the_lock_screen() {
+        assert_eq!(reopen_step(true, true, false, false), ReopenStep::Wait);
+        assert_eq!(reopen_step(true, false, false, false), ReopenStep::Open);
+        assert_eq!(reopen_step(false, false, false, false), ReopenStep::Wait);
+    }
+
+    #[test]
+    fn reopen_asks_for_the_vault_first_and_waits_for_its_window() {
+        assert_eq!(reopen_step(true, false, false, true), ReopenStep::AskVault);
+        assert_eq!(reopen_step(true, false, true, true), ReopenStep::Wait);
+        assert_eq!(reopen_step(true, false, true, false), ReopenStep::Wait);
+    }
+
+    #[test]
+    fn unnamed_local_terminals_are_not_reopened() {
+        assert!(!reopens(&Session { kind: Kind::Shell, ..Default::default() }));
+        assert!(reopens(&Session { kind: Kind::Shell, name: "Build".into(), ..Default::default() }));
+        assert!(reopens(&Session { kind: Kind::Ssh, host: "h".into(), ..Default::default() }));
+    }
+
+    #[test]
+    fn an_update_restart_keeps_the_tabs_unless_the_setting_says_never() {
+        assert!(update_restart_reopens("ask"));
+        assert!(update_restart_reopens("always"));
+        assert!(!update_restart_reopens("never"));
+    }
 
     #[test]
     fn a_shortcut_passes_the_session_name_as_one_argument() {

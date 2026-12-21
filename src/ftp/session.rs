@@ -456,6 +456,12 @@ pub struct Shared {
     pub deleting: bool,
     /// Remote paths a finished deletion removed (the tab leaves them if it shows one).
     pub deleted: Vec<String>,
+    /// What the running deletion was asked to remove, and the folders a running download scan
+    /// reads: entries there are not moved meanwhile.
+    pub del_roots: Vec<String>,
+    pub scan_roots: Vec<String>,
+    /// Sub-folders per server folder, for the folder tree.
+    pub tree: crate::ftp::tree::TreeCache,
     /// The jobs in their order (top = running).
     pub jobs: Vec<Job>,
     pub next_job: u64,
@@ -484,6 +490,17 @@ pub struct HostKeyRefusal {
 }
 
 impl Shared {
+    /// Server paths that a transfer, deletion or download scan is working on now.
+    pub fn busy_remote_paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.queue.iter().map(|i| i.remote.clone()).collect();
+        if self.deleting {
+            out.extend(self.del_roots.iter().cloned());
+        }
+        if self.scan.as_ref().is_some_and(|t| t.finished.is_none()) {
+            out.extend(self.scan_roots.iter().cloned());
+        }
+        out
+    }
     pub fn log(&mut self, kind: LogKind, text: impl Into<String>) {
         let text: String = text.into();
         let label = match kind {
@@ -716,6 +733,7 @@ fn scan_update(shared: &Arc<Mutex<Shared>>, globals: &Globals, last: &mut Instan
 fn scan_finish(shared: &Arc<Mutex<Shared>>, globals: &Globals, ok: bool, summary: String) {
     let mut s = lock(shared);
     s.scan_cancel = false;
+    s.scan_roots.clear();
     if let Some(t) = s.scan.as_mut() {
         t.finished = Some((summary.clone(), Instant::now(), ok));
         t.current.clear();
@@ -815,6 +833,7 @@ fn queue_delete(shared: &Arc<Mutex<Shared>>, par_limit: u32, items: Vec<(String,
     } else {
         s.log(LogKind::Status, t("ftp.sess.delete_more"));
     }
+    s.del_roots.extend(items.iter().map(|(p, _)| p.clone()));
     let job = s.del.job;
     if let Some(j) = s.job_mut(job) {
         j.files_total += n as u64;
@@ -1174,6 +1193,7 @@ fn finish_delete(shared: &Arc<Mutex<Shared>>, globals: &Globals) {
     s.del.waiting.clear();
     s.del.active = false;
     s.deleting = false;
+    s.del_roots.clear();
 }
 
 pub enum Cmd {
@@ -1181,6 +1201,10 @@ pub enum Cmd {
     List(String),
     Mkdir(String),
     Rename(String, String),
+    /// Only the sub-folders of a folder, for the tree: the open folder and its list stay.
+    ListDirs(String),
+    /// Entries (full paths) into a folder; one whose name is there already stays where it is.
+    Move { from: Vec<String>, to_dir: String },
     Chmod(Vec<String>, u32),
     /// Remote entries (full path, is_dir, size) into a local folder.
     Download { items: Vec<(String, bool, u64)>, local_dir: PathBuf, open_after: bool },
@@ -1641,6 +1665,7 @@ fn browse_worker(site: Site, shared: Arc<Mutex<Shared>>, globals: Arc<Globals>, 
                 c.quit();
             }
             permit = None;
+            lock(&shared).tree.clear();
             lock(&shared).log(LogKind::Status, t("ftp.sess.disconnected"));
             set_state(ConnState::Disconnected);
             if !alive.load(Ordering::SeqCst) {
@@ -1673,7 +1698,8 @@ fn browse_worker(site: Site, shared: Arc<Mutex<Shared>>, globals: Arc<Globals>, 
                 c
             }) {
                 Ok(mut c) => {
-                    let start = if !site.remote_dir.trim().is_empty() && lock(&shared).remote_dir.is_empty() {
+                    let from_site = !site.remote_dir.trim().is_empty() && lock(&shared).remote_dir.is_empty();
+                    let start = if from_site {
                         site.remote_dir.trim().to_string()
                     } else {
                         let cur = lock(&shared).remote_dir.clone();
@@ -1685,6 +1711,8 @@ fn browse_worker(site: Site, shared: Arc<Mutex<Shared>>, globals: Arc<Globals>, 
                     };
                     {
                         let mut s = lock(&shared);
+                        // a new connection: the server may have changed meanwhile
+                        s.tree.clear();
                         s.log(LogKind::Status, t("ftp.sess.connected"));
                         if s.remote_dir.is_empty() {
                             s.remote_dir = start.clone();
@@ -1693,13 +1721,24 @@ fn browse_worker(site: Site, shared: Arc<Mutex<Shared>>, globals: Arc<Globals>, 
                     client = Some(c);
                     set_state(ConnState::Connected);
                     if matches!(cmd, Cmd::Connect) {
-                        do_list(client.as_mut().unwrap(), &start, &shared, &globals);
+                        let c = client.as_mut().unwrap();
+                        let ok = do_list(c, &start, &shared, &globals);
+                        // the server's start folder (or the folder of the last run) is gone: the login folder instead
+                        if from_site && ok && lock(&shared).remote_error.is_some() {
+                            let home = c.pwd().unwrap_or_else(|_| "/".into());
+                            if home != start {
+                                lock(&shared).remote_dir = home.clone();
+                                do_list(c, &home, &shared, &globals);
+                            }
+                        }
                         continue;
                     }
                 }
                 Err(e) => {
                     let timeout = globals.settings().timeout_secs;
                     let mut s = lock(&shared);
+                    // the command is dropped: no folder of the tree waits for it any more
+                    s.tree.clear();
                     s.log(LogKind::Error, tf("ftp.sess.connect_failed", &[("err", &crate::ftp::remote::shown_error(&e))]));
                     if let Some(h) = crate::ftp::diag::hint_for(&e, timeout) {
                         s.log(LogKind::Status, tf("ftp.sess.cause", &[("hint", &h)]));
@@ -1734,6 +1773,11 @@ fn is_conn_error(e: &str) -> bool {
         || e.contains("zeitüberschreitung") || e.contains("os error") || e.contains("socket") || e.starts_with("421") // i18n-ok: OS error text
 }
 
+/// Whether a name is taken among `entries`, whatever its case (some servers would replace it).
+fn name_taken(entries: &[remote::Entry], name: &str) -> bool {
+    entries.iter().any(|e| e.name.to_lowercase() == name.to_lowercase())
+}
+
 fn do_list(c: &mut Client, dir: &str, shared: &Arc<Mutex<Shared>>, globals: &Globals) -> bool {
     lock(shared).log(LogKind::Status, tf("ftp.sess.listing", &[("dir", &dir)]));
     globals.repaint();
@@ -1743,6 +1787,7 @@ fn do_list(c: &mut Client, dir: &str, shared: &Arc<Mutex<Shared>>, globals: &Glo
             let mut s = lock(shared);
             s.log(LogKind::Status, tf("ftp.sess.listed", &[("dir", &dir), ("n", &entries.len())]));
             s.remote_dir = dir.to_string();
+            s.tree.fill(dir, &entries);
             s.remote_entries = Some(entries);
             s.remote_error = None;
             s.remote_version += 1;
@@ -1779,7 +1824,10 @@ fn run_cmd(c: &mut Client, cmd: Cmd, shared: &Arc<Mutex<Shared>>, globals: &Arc<
         }
     };
     match cmd {
-        Cmd::Connect => do_list(c, &cur, shared, globals),
+        Cmd::Connect => {
+            lock(shared).tree.clear();
+            do_list(c, &cur, shared, globals)
+        }
         Cmd::List(dir) => do_list(c, &dir, shared, globals),
         Cmd::Mkdir(path) => {
             lock(shared).log(LogKind::Command, format!("MKD {path}"));
@@ -1789,6 +1837,70 @@ fn run_cmd(c: &mut Client, cmd: Cmd, shared: &Arc<Mutex<Shared>>, globals: &Arc<
         Cmd::Rename(from, to) => {
             lock(shared).log(LogKind::Command, format!("RNFR {from} → RNTO {to}"));
             let ok = report(c.rename(&from, &to), t("ftp.sess.rename"));
+            ok && do_list(c, &cur, shared, globals)
+        }
+        Cmd::ListDirs(dir) => {
+            lock(shared).log(LogKind::Status, tf("ftp.sess.listing", &[("dir", &dir)]));
+            let r = c.list(&dir);
+            let mut s = lock(shared);
+            let ok = match r {
+                Ok(entries) => {
+                    s.tree.fill(&dir, &entries);
+                    true
+                }
+                Err(e) => {
+                    s.log(LogKind::Error, tf("ftp.sess.list_failed", &[("dir", &dir), ("err", &e)]));
+                    s.tree.set_error(&dir, remote::shown_error(&e));
+                    !is_conn_error(&e)
+                }
+            };
+            s.remote_version += 1;
+            drop(s);
+            globals.repaint();
+            ok
+        }
+        Cmd::Move { from, to_dir } => {
+            let there = match c.list(&to_dir) {
+                Ok(e) => e,
+                Err(e) => {
+                    lock(shared).log(LogKind::Error, tf("ftp.sess.list_failed", &[("dir", &to_dir), ("err", &e)]));
+                    globals.repaint();
+                    return !is_conn_error(&e);
+                }
+            };
+            let mut ok = true;
+            for f in &from {
+                let name = remote::file_name(f);
+                // a listing may leave out hidden files (plain LIST on some FTP servers): ask for
+                // the target itself too, so nothing there is ever replaced
+                if name_taken(&there, &name) || c.stat(&remote::join(&to_dir, &name)).is_some() {
+                    lock(shared).log(LogKind::Error, tf("ftp.sess.move_exists", &[("name", &name), ("dir", &to_dir)]));
+                    continue;
+                }
+                let to = remote::join(&to_dir, &name);
+                lock(shared).log(LogKind::Command, format!("RNFR {f} → RNTO {to}"));
+                if !report(c.rename(f, &to), t("ftp.sess.move")) {
+                    ok = false;
+                    break;
+                }
+            }
+            // the tree reads the folders the entries left and reached anew
+            let mut dirs: Vec<String> = from.iter().map(|f| remote::parent(f)).collect();
+            dirs.push(to_dir.clone());
+            dirs.sort();
+            dirs.dedup();
+            for d in dirs {
+                if !ok {
+                    break;
+                }
+                match c.list(&d) {
+                    Ok(e) => lock(shared).tree.fill(&d, &e),
+                    Err(e) => {
+                        lock(shared).tree.forget(&d);
+                        ok = !is_conn_error(&e);
+                    }
+                }
+            }
             ok && do_list(c, &cur, shared, globals)
         }
         Cmd::Chmod(paths, mode) => {
@@ -1834,6 +1946,7 @@ fn run_cmd(c: &mut Client, cmd: Cmd, shared: &Arc<Mutex<Shared>>, globals: &Arc<
                 let mut s = lock(shared);
                 s.scan = Some(Task::new(t("ftp.sess.scan_title")));
                 s.scan_cancel = false;
+                s.scan_roots = stack.iter().map(|(r, _)| r.clone()).collect();
             }
             let mut stopped = false;
             while let Some((rdir, ldir)) = stack.pop() {
@@ -2698,6 +2811,21 @@ mod live_tests {
     }
 
     #[test]
+    fn live_a_missing_start_folder_falls_back_to_the_login_folder() {
+        let Some(mut site) = site() else { return };
+        site.remote_dir = "/gibt-es-nicht".into();
+        let t = Tab::open(1, site, globals());
+        let listed = || { let s = lock(&t.shared); s.remote_entries.is_some() || s.remote_error.is_some() };
+        assert!(wait(listed, 20, &[&t]), "the tab lists something");
+        assert!(wait(|| lock(&t.shared).remote_entries.is_some(), 10, &[&t]), "the login folder is listed");
+        let s = lock(&t.shared);
+        assert!(s.remote_error.is_none(), "error: {:?}", s.remote_error);
+        assert_eq!(s.remote_dir, "/");
+        drop(s);
+        t.close();
+    }
+
+    #[test]
     fn two_tabs_transfer_in_parallel() {
         let Some(site) = site() else { return };
         let g = globals();
@@ -3062,6 +3190,138 @@ mod live_tests {
         let _ = del_job;
         assert!(wait(|| lock(&t.shared).jobs.is_empty() && !lock(&t.shared).deleting, 60, &[&t]), "all jobs done");
         assert!(lock(&t.shared).deleted.contains(&base), "the deletion finished");
+        t.close();
+    }
+
+    #[test]
+    fn shared_busy_paths_list_queued_deleting_and_scanned_paths() {
+        let mut s = Shared::default();
+        s.queue.push(QueueItem::new(1, Direction::Upload, PathBuf::new(), "/up/a.bin".into(), 0));
+        s.done.push(QueueItem::new(2, Direction::Upload, PathBuf::new(), "/up/done.bin".into(), 0));
+        assert_eq!(s.busy_remote_paths(), vec!["/up/a.bin".to_string()]);
+        s.deleting = true;
+        s.del_roots = vec!["/old".into()];
+        s.scan = Some(Task::new("scan".into()));
+        s.scan_roots = vec!["/get".into()];
+        let b = s.busy_remote_paths();
+        assert!(b.contains(&"/old".to_string()) && b.contains(&"/get".to_string()), "{b:?}");
+        s.deleting = false;
+        s.scan.as_mut().unwrap().finished = Some((String::new(), Instant::now(), true));
+        assert_eq!(s.busy_remote_paths(), vec!["/up/a.bin".to_string()]);
+    }
+
+    #[test]
+    fn a_name_clashes_whatever_its_case() {
+        let e = |n: &str| remote::Entry { name: n.into(), ..Default::default() };
+        let there = vec![e("B.TXT"), e("x")];
+        assert!(name_taken(&there, "b.txt"));
+        assert!(name_taken(&there, "X"));
+        assert!(!name_taken(&there, "a.txt"));
+    }
+
+    #[test]
+    fn a_failed_connection_leaves_no_folder_loading() {
+        let site = Site { host: "127.0.0.1".into(), port: 1, user: "x".into(), ..Default::default() };
+        let g = globals();
+        {
+            let mut st = g.settings();
+            st.reconnect_count = 0;
+            g.set_settings(st);
+        }
+        let t = Tab::open_idle(1, site, g);
+        lock(&t.shared).tree.set_loading("/x");
+        t.send(Cmd::ListDirs("/x".into()));
+        assert!(wait(|| matches!(lock(&t.shared).state, Some(ConnState::Failed(_))), 30, &[&t]), "the connection fails");
+        assert!(!lock(&t.shared).tree.node("/x").is_some_and(|n| n.loading), "still loading");
+        t.close();
+    }
+
+    fn listed_names(t: &Tab, dir: &str) -> Vec<String> {
+        let d = dir.to_string();
+        let before = lock(&t.shared).remote_version;
+        t.send(Cmd::List(d.clone()));
+        assert!(wait(|| { let s = lock(&t.shared); s.remote_version > before && s.remote_dir == d && s.remote_entries.is_some() }, 10, &[t]), "{dir} listed");
+        let mut n: Vec<String> = lock(&t.shared).remote_entries.clone().unwrap_or_default().into_iter().map(|e| e.name).collect();
+        n.sort();
+        n
+    }
+
+    fn make_tree(t: &Tab, base: &str, dirs: &[&str], files: &[&str]) {
+        for d in dirs {
+            t.send(Cmd::Mkdir(format!("{base}/{d}")));
+        }
+        let src = std::env::temp_dir().join(format!("mv-src-{}-{}", std::process::id(), remote::file_name(base)));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(&src).unwrap();
+        let mut items = vec![];
+        for f in files {
+            let p = src.join(remote::file_name(f));
+            std::fs::write(&p, f.as_bytes()).unwrap();
+            items.push(QueueItem::new(t.globals.next_item.fetch_add(1, Ordering::SeqCst), Direction::Upload, p, format!("{base}/{f}"), f.len() as u64));
+        }
+        let n = items.len();
+        t.add(items);
+        assert!(wait(|| { let s = lock(&t.shared); s.queue.is_empty() && s.done.len() + s.failed.len() >= n }, 30, &[t]), "files uploaded");
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn live_listing_dirs_fills_the_tree_and_leaves_the_list_alone() {
+        let Some(site) = site() else { return };
+        let t = Tab::open(1, site, globals());
+        assert!(wait(|| lock(&t.shared).state() == ConnState::Connected && lock(&t.shared).remote_entries.is_some(), 20, &[&t]));
+        let base = format!("/tree-{}", std::process::id());
+        t.send(Cmd::Mkdir(base.clone()));
+        t.send(Cmd::Mkdir(format!("{base}/kid")));
+        listed_names(&t, "/");
+        assert!(lock(&t.shared).tree.node("/").and_then(|n| n.dirs.clone()).is_some_and(|d| d.contains(&base[1..].to_string())), "a listing fills the tree");
+        t.send(Cmd::ListDirs(base.clone()));
+        assert!(wait(|| lock(&t.shared).tree.node(&base).is_some_and(|n| n.dirs.is_some()), 10, &[&t]), "the folder's sub-folders are read");
+        let s = lock(&t.shared);
+        assert_eq!(s.tree.node(&base).unwrap().dirs.as_deref(), Some(&["kid".to_string()][..]));
+        assert_eq!(s.remote_dir, "/", "the list stays where it was");
+        drop(s);
+        t.delete(vec![(base.clone(), true)]);
+        let _ = wait(|| lock(&t.shared).deleted.iter().any(|d| *d == base), 30, &[&t]);
+        t.close();
+    }
+
+    #[test]
+    fn live_move_puts_entries_into_the_target_and_skips_clashes() {
+        let Some(site) = site() else { return };
+        let t = Tab::open(1, site, globals());
+        assert!(wait(|| lock(&t.shared).state() == ConnState::Connected && lock(&t.shared).remote_entries.is_some(), 20, &[&t]));
+        let base = format!("/mv-{}", std::process::id());
+        t.send(Cmd::Mkdir(base.clone()));
+        make_tree(&t, &base, &["src", "dst", "src/sub"], &["src/a.txt", "src/b.txt", "dst/B.TXT"]);
+        t.send(Cmd::Move { from: vec![format!("{base}/src/a.txt"), format!("{base}/src/b.txt"), format!("{base}/src/sub")], to_dir: format!("{base}/dst") });
+        assert!(wait(|| lock(&t.shared).log.iter().any(|l| l.text.contains("b.txt") && l.kind == LogKind::Error), 10, &[&t]), "the clash is logged");
+        assert_eq!(listed_names(&t, &format!("{base}/dst")), ["B.TXT", "a.txt", "sub"]);
+        assert_eq!(listed_names(&t, &format!("{base}/src")), ["b.txt"]);
+        t.delete(vec![(base.clone(), true)]);
+        let _ = wait(|| lock(&t.shared).deleted.iter().any(|d| *d == base), 30, &[&t]);
+        t.close();
+    }
+
+    #[test]
+    fn live_move_a_folder_one_level_up() {
+        let Some(site) = site() else { return };
+        let t = Tab::open(1, site, globals());
+        assert!(wait(|| lock(&t.shared).state() == ConnState::Connected && lock(&t.shared).remote_entries.is_some(), 20, &[&t]));
+        let base = format!("/up1-{}", std::process::id());
+        t.send(Cmd::Mkdir(base.clone()));
+        make_tree(&t, &base, &["p", "p/q", "p/q/r"], &["p/q/r/f.txt"]);
+        t.send(Cmd::Move { from: vec![format!("{base}/p/q/r")], to_dir: format!("{base}/p") });
+        // the tree knows both folders anew without being asked
+        let p = format!("{base}/p");
+        let q = format!("{base}/p/q");
+        assert!(wait(|| lock(&t.shared).tree.node(&p).and_then(|n| n.dirs.clone()) == Some(vec!["q".into(), "r".into()]), 10, &[&t]), "target not re-read: {:?}", lock(&t.shared).tree.node(&p));
+        assert_eq!(lock(&t.shared).tree.node(&q).and_then(|n| n.dirs.clone()), Some(vec![]), "source not re-read");
+        assert_eq!(listed_names(&t, &format!("{base}/p")), ["q", "r"]);
+        assert!(listed_names(&t, &format!("{base}/p/q")).is_empty());
+        assert_eq!(listed_names(&t, &format!("{base}/p/r")), ["f.txt"]);
+        t.delete(vec![(base.clone(), true)]);
+        let _ = wait(|| lock(&t.shared).deleted.iter().any(|d| *d == base), 30, &[&t]);
         t.close();
     }
 
