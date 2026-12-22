@@ -999,9 +999,25 @@ impl FileTab {
         let (drag_from, dragged) = self.drag_names();
         let hidden = self.hidden();
         let (sources, rows, busy): (Vec<String>, Vec<tree::TreeRow>, Vec<String>) = if side == Side::Remote {
-            let s = lock(&self.tab.shared);
+            let mut s = lock(&self.tab.shared);
             let sources = if drag_from == Some(Side::Remote) { dragged.iter().map(|n| remote::join(&self.remote_dir, n)).collect() } else { vec![] };
-            (sources, tree::rows(&s.tree, &self.remote_dir, hidden), s.busy_remote_paths())
+            let rows = tree::rows(&s.tree, &self.remote_dir, hidden);
+            // the queue's paths only while something of the server is dragged (they are many)
+            let busy = if drag_from == Some(Side::Remote) { s.busy_remote_paths() } else { vec![] };
+            // an unfolded folder nothing is known of (after a refresh or a new connection) is read
+            let unread: Vec<String> = if s.state() == ConnState::Connected || self.demo {
+                rows.iter().filter(|r| r.open && s.tree.expanded.contains(&r.path) && s.tree.node(&r.path).is_none()).map(|r| r.path.clone()).collect()
+            } else {
+                vec![]
+            };
+            for path in &unread {
+                s.tree.set_loading(path);
+            }
+            drop(s);
+            for path in unread {
+                self.send_cmd(Cmd::ListDirs(path));
+            }
+            (sources, rows, busy)
         } else {
             self.load_local_tree();
             let sources = if drag_from == Some(Side::Local) { dragged.iter().map(|n| local::tree_path(&local::child(&self.local.dir, n))).collect() } else { vec![] };
@@ -1039,7 +1055,7 @@ impl FileTab {
                 let arrow = egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(14.0, ROW));
                 let known_empty = cache_empty(self, &row.path);
                 let under = pointer.is_some_and(|q| rect.contains(q) && ui.clip_rect().contains(q));
-                let ok = match drag_from {
+                let ok = under && match drag_from {
                     Some(f) if f == side => tree::move_target_ok(&sources, &row.path) && !tree::target_in_use(&row.path, &busy),
                     Some(_) => true,
                     None => false,
@@ -3300,6 +3316,18 @@ mod tests {
         assert!(ft.demo_sent.iter().any(|c| matches!(c, Cmd::ListDirs(d) if d == "/var/www/html/uploads")), "no ListDirs");
         assert!(!ft.demo_sent.iter().any(|c| matches!(c, Cmd::List(_))), "the arrow opened the folder");
         assert!(lock(&ft.tab.shared).tree.node("/var/www/html/uploads").is_some_and(|n| n.loading));
+    }
+
+    #[test]
+    fn an_unfolded_folder_is_read_again_after_a_refresh() {
+        let ctx = egui::Context::default();
+        let mut ft = tab_tree(&ctx);
+        lock(&ft.tab.shared).tree.expanded.insert("/var/www/html/uploads".into());
+        view_frame(&ctx, &mut ft, vec![]);
+        assert!(ft.demo_sent.iter().any(|c| matches!(c, Cmd::ListDirs(d) if d == "/var/www/html/uploads")), "the folder shows open and empty, and nothing reads it");
+        let n = ft.demo_sent.len();
+        view_frame(&ctx, &mut ft, vec![]);
+        assert_eq!(ft.demo_sent.len(), n, "asked again in the next frame");
     }
 
     #[test]

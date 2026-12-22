@@ -274,9 +274,11 @@ pub fn rename(dir: &Path, old: &str, new: &str) -> std::io::Result<()> {
 /// same name (whatever its case), and never moves a folder into itself.
 pub fn move_into(dir: &Path, names: &[String], target: &Path) -> Vec<(String, std::io::Result<()>)> {
     use std::io::{Error, ErrorKind};
-    let there: Vec<String> = std::fs::read_dir(target)
-        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect())
-        .unwrap_or_default();
+    // a target that cannot be read is no target: what is in it is unknown, and a rename replaces
+    let there: Vec<String> = match std::fs::read_dir(target) {
+        Ok(rd) => rd.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect(),
+        Err(e) => return names.iter().map(|n| (n.clone(), Err(Error::new(e.kind(), format!("{}: {e}", target.display()))))).collect(),
+    };
     names
         .iter()
         .map(|name| {

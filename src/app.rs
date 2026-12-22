@@ -380,6 +380,18 @@ fn reopen_list(setting: &str, answer: Option<bool>, tabs: Vec<crate::store::Open
     if answer.unwrap_or(setting == "always") { tabs } else { Vec::new() }
 }
 
+/// The stored tabs after this exit: while the last run's tabs have not come back yet (closed at
+/// the master password question), nothing is open and the stored ones stay.
+fn reopen_at_exit(pending: bool, stored: Vec<crate::store::OpenTab>, now: Vec<crate::store::OpenTab>) -> Vec<crate::store::OpenTab> {
+    if pending { stored } else { now }
+}
+
+/// Whether this start brings the last run's tabs back: not when it was started to open one
+/// session (a shortcut, `--session` or `--local`).
+fn reopen_due(stored: bool, setting: &str, opens_a_session: bool) -> bool {
+    stored && setting != "never" && !opens_a_session
+}
+
 /// What to do about the tabs of the last run in this frame.
 #[derive(Debug, PartialEq, Eq)]
 enum ReopenStep {
@@ -540,7 +552,7 @@ impl App {
         if app.screenshot.is_none() {
             app.auto_unlock();
         }
-        app.reopen_pending = !app.store.reopen.is_empty() && app.store.settings.reopen_sessions != "never" && app.screenshot.is_none();
+        app.reopen_pending = reopen_due(!app.store.reopen.is_empty(), &app.store.settings.reopen_sessions, open.is_some()) && app.screenshot.is_none();
         if (crate::vault::exists() && app.vault.is_none() && app.store.settings.master_prompt == "startup" && app.screenshot.is_none()) || preview_lock {
             app.lock_screen = true;
         }
@@ -1927,6 +1939,8 @@ impl eframe::App for App {
             ReopenStep::Open => {
                 self.reopen_pending = false;
                 self.reopen_last(&ctx);
+                // taken: a second window started meanwhile does not open them once more
+                self.dirty = true;
             }
         }
         self.screenshot_step(&ctx);
@@ -1953,8 +1967,12 @@ impl eframe::App for App {
         if self.exit_ok && !self.update.applying() {
             if self.screenshot.is_none() {
                 let (tabs, active) = self.open_tabs();
-                self.store.reopen = reopen_list(&self.store.settings.reopen_sessions, self.exit_reopen, tabs);
-                self.store.reopen_active = active;
+                let pending = self.reopen_pending;
+                let stored = std::mem::take(&mut self.store.reopen);
+                self.store.reopen = reopen_at_exit(pending, stored, reopen_list(&self.store.settings.reopen_sessions, self.exit_reopen, tabs));
+                if !pending {
+                    self.store.reopen_active = active;
+                }
             }
             for (_, mut p) in self.tunnel_procs.drain() {
                 let _ = p.child.kill();
@@ -2106,8 +2124,24 @@ mod tests {
         assert!(reopen_list("never", None, vec![open_tab("a")]).is_empty());
         assert!(reopen_list("ask", Some(false), vec![open_tab("a")]).is_empty());
         assert!(reopen_list("always", Some(false), vec![open_tab("a")]).is_empty());
-        // the update's restart and other exits without an answer keep nothing while the setting asks
+        // an exit without an answer keeps nothing while the setting asks
         assert!(reopen_list("ask", None, vec![open_tab("a")]).is_empty());
+    }
+
+    #[test]
+    fn an_exit_before_the_tabs_came_back_keeps_the_stored_ones() {
+        let names = |v: Vec<crate::store::OpenTab>| v.into_iter().map(|t| t.session.name).collect::<Vec<_>>();
+        // closed at the master password question: nothing is open yet, the list stays
+        assert_eq!(names(reopen_at_exit(true, vec![open_tab("a")], vec![])), ["a"]);
+        assert_eq!(names(reopen_at_exit(false, vec![open_tab("a")], vec![open_tab("b")])), ["b"]);
+    }
+
+    #[test]
+    fn a_start_with_a_session_to_open_brings_no_tabs_back() {
+        assert!(reopen_due(true, "ask", false));
+        assert!(!reopen_due(true, "ask", true), "a shortcut's start opened all the last tabs too");
+        assert!(!reopen_due(false, "always", false));
+        assert!(!reopen_due(true, "never", false));
     }
 
     #[test]
